@@ -1,0 +1,23 @@
+{
+  "name": "dev-squad",
+  "version": "0.1.0",
+  "description": "Zero-dependency multi-agent tmux cockpit, Unix-socket broker, MCP blackboard, lifecycle hooks, and Web Mission Control for Claude Code & Antigravity.",
+  "type": "module",
+  "bin": {
+    "dev-squad": "./dist/cli/index.js"
+  },
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "test": "npm run build && node --test dist/tests/*.test.js",
+    "install:global": "npm run build && node scripts/install.mjs",
+    "demo": "npm run build && node dist/cli/index.js demo"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.7.2"
+  }
+}
