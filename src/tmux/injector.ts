@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import type { WakeResult } from '../shared/protocol.js';
+import { buildTmuxEnv } from './controller.js';
 
 export interface TmuxInjectOptions {
   paneId: string;
@@ -13,10 +14,12 @@ export interface TmuxInjectOptions {
 function runTmuxCommand(
   args: string[],
   stdinText?: string,
+  tmuxSocketName?: string,
 ): Promise<{ code: number; stdout: string; stderr: string }> {
   return new Promise((resolve) => {
     const child = spawn('tmux', args, {
       stdio: [stdinText !== undefined ? 'pipe' : 'ignore', 'pipe', 'pipe'],
+      env: buildTmuxEnv(tmuxSocketName),
     });
 
     const outChunks: Buffer[] = [];
@@ -63,14 +66,11 @@ export async function injectPromptIntoPane(
   const sock = prefixSocketArgs(options.tmuxSocketName);
 
   // Verify target pane still exists
-  const check = await runTmuxCommand([
-    ...sock,
-    'display-message',
-    '-p',
-    '-t',
-    options.paneId,
-    '#{pane_id}',
-  ]);
+  const check = await runTmuxCommand(
+    [...sock, 'display-message', '-p', '-t', options.paneId, '#{pane_id}'],
+    undefined,
+    options.tmuxSocketName,
+  );
   if (check.code !== 0 || !check.stdout.trim()) {
     return {
       delivered: false,
@@ -82,6 +82,7 @@ export async function injectPromptIntoPane(
   const load = await runTmuxCommand(
     [...sock, 'load-buffer', '-b', bufferName, '-'],
     cleanText,
+    options.tmuxSocketName,
   );
   if (load.code !== 0) {
     return {
@@ -100,7 +101,11 @@ export async function injectPromptIntoPane(
     '-t',
     options.paneId,
   ];
-  const paste = await runTmuxCommand(pasteArgs);
+  const paste = await runTmuxCommand(
+    pasteArgs,
+    undefined,
+    options.tmuxSocketName,
+  );
   if (paste.code !== 0) {
     return {
       delivered: false,
@@ -110,13 +115,11 @@ export async function injectPromptIntoPane(
 
   await sleep(options.submitDelayMs ?? 70);
 
-  const enter = await runTmuxCommand([
-    ...sock,
-    'send-keys',
-    '-t',
-    options.paneId,
-    'Enter',
-  ]);
+  const enter = await runTmuxCommand(
+    [...sock, 'send-keys', '-t', options.paneId, 'Enter'],
+    undefined,
+    options.tmuxSocketName,
+  );
   if (enter.code !== 0) {
     return {
       delivered: false,

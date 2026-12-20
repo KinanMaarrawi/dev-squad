@@ -57,7 +57,13 @@ export function scanGitRadar(
   for (const line of lines) {
     if (line.startsWith('## ')) {
       const header = line.slice(3).trim();
-      branch = header.split('...')[0]?.split(' ')[0] || 'HEAD';
+      if (header.startsWith('No commits yet on ')) {
+        branch = header.slice('No commits yet on '.length).trim();
+      } else if (header.startsWith('Initial commit on ')) {
+        branch = header.slice('Initial commit on '.length).trim();
+      } else {
+        branch = header.split('...')[0]?.split(' ')[0] || 'HEAD';
+      }
       continue;
     }
 

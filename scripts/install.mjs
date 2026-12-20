@@ -1,5 +1,5 @@
 #!/usr/bin/node
-import { installGlobalDevSquad } from '../dist/cli/installer.js';
+import { installGlobalDevSquad } from '../dist/src/cli/installer.js';
 
 const res = installGlobalDevSquad();
 console.log('✓ Installed dev-squad global CLI and Antigravity plugin:');

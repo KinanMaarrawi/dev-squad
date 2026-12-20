@@ -9,10 +9,22 @@ export interface ResolvedActiveSession {
 }
 
 export function getStateRoot(): string {
-  return (
-    process.env.DEV_SQUAD_STATE_DIR ||
-    path.join(os.homedir(), '.local', 'state', 'dev-squad')
-  );
+  if (process.env.DEV_SQUAD_STATE_DIR) {
+    return process.env.DEV_SQUAD_STATE_DIR;
+  }
+  const preferred = path.join(os.homedir(), '.local', 'state', 'dev-squad');
+  try {
+    fs.mkdirSync(preferred, { recursive: true, mode: 0o700 });
+    fs.accessSync(preferred, fs.constants.W_OK);
+    return preferred;
+  } catch {
+    const fallback = path.join(
+      os.tmpdir(),
+      `dev-squad-state-${process.getuid?.() ?? 0}`,
+    );
+    fs.mkdirSync(fallback, { recursive: true, mode: 0o700 });
+    return fallback;
+  }
 }
 
 export function getSessionsDir(): string {

@@ -104,16 +104,20 @@ export async function runSimulatedAgent(opts: {
     const isSplit = promptText.includes('/split');
 
     if (isRelayWake) {
-      console.log(`  ${C.cyan}⚡ MCP tool:${C.reset} peer_inbox({ unreadOnly: true })`);
+      const unreadOnly = !promptText.includes('[dev-squad auto-relay');
+      console.log(`  ${C.cyan}⚡ MCP tool:${C.reset} peer_inbox({ unreadOnly: ${unreadOnly} })`);
       const inbox = await brokerRequest<{ messages: PeerMessage[] }>(
         socketPath!,
         'POST',
         '/inbox',
-        { agent, unreadOnly: true, markRead: true },
+        { agent, unreadOnly, markRead: true },
       );
       await sleep(beat);
 
-      const latest = inbox.messages[inbox.messages.length - 1];
+      const peerMsgs = inbox.messages.filter(
+        (m) => m.from === 'claude' || m.from === 'gemini',
+      );
+      const latest = peerMsgs[peerMsgs.length - 1];
       if (latest) {
         console.log(
           `  ${C.green}✓ Received [${latest.kind}] from ${latest.from}:${C.reset} "${latest.summary}"`,
@@ -294,59 +298,39 @@ export async function runSimulatedAgent(opts: {
     printPrompt();
   };
 
-  let bracketBuf = '';
-  let inBracket = false;
+  let burstLines: string[] = [];
+  let burstTimer: ReturnType<typeof setTimeout> | undefined;
 
+  const enqueueLine = (rawLine: string): void => {
+    const cleaned = rawLine
+      .replace(/\x1b\[200~/g, '')
+      .replace(/\x1b\[201~/g, '')
+      .trim();
+    if (!cleaned) return;
+    burstLines.push(cleaned);
+    if (burstTimer) clearTimeout(burstTimer);
+    burstTimer = setTimeout(() => {
+      const combined = burstLines.join('\n').trim();
+      burstLines = [];
+      if (combined) {
+        queue.push(combined);
+        void drainQueue();
+      }
+    }, 45);
+  };
+
+  const rl = readline.createInterface({
+    input: process.stdin,
+    crlfDelay: Infinity,
+    terminal: false,
+  });
   if (process.stdin.isTTY) {
-    // Enable line reading while stripping ANSI bracketed-paste wrappers if present
-    const rl = readline.createInterface({
-      input: process.stdin,
-      output: process.stdout,
-      terminal: false,
-    });
     printPrompt();
-    rl.on('line', (rawLine) => {
-      const cleaned = rawLine
-        .replace(/\x1b\[200~/g, '')
-        .replace(/\x1b\[201~/g, '')
-        .trim();
-      if (!cleaned) {
-        if (!processing) printPrompt();
-        return;
-      }
-      if (inBracket) {
-        bracketBuf += `\n${cleaned}`;
-        if (rawLine.includes('\x1b[201~')) {
-          inBracket = false;
-          queue.push(bracketBuf.trim());
-          bracketBuf = '';
-          void drainQueue();
-        }
-        return;
-      }
-      queue.push(cleaned);
-      void drainQueue();
-    });
-
-    await new Promise<void>((resolve) => {
-      rl.on('close', () => resolve());
-    });
-  } else {
-    const rl = readline.createInterface({
-      input: process.stdin,
-      crlfDelay: Infinity,
-    });
-    rl.on('line', (rawLine) => {
-      const cleaned = rawLine
-        .replace(/\x1b\[200~/g, '')
-        .replace(/\x1b\[201~/g, '')
-        .trim();
-      if (!cleaned) return;
-      queue.push(cleaned);
-      void drainQueue();
-    });
-    await new Promise<void>((resolve) => {
-      rl.on('close', () => resolve());
-    });
   }
+  rl.on('line', (rawLine) => {
+    enqueueLine(rawLine);
+  });
+  await new Promise<void>((resolve) => {
+    rl.on('close', () => resolve());
+  });
 }

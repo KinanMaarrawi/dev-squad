@@ -1,5 +1,20 @@
 import { execFileSync, spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { getRuntimeDir } from '../shared/paths.js';
 import type { AgentId } from '../shared/protocol.js';
+
+export function buildTmuxEnv(tmuxSocketName?: string): NodeJS.ProcessEnv {
+  if (!tmuxSocketName) return process.env;
+  const dir = path.join(getRuntimeDir(), 'tmux');
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  try {
+    fs.chmodSync(dir, 0o700);
+  } catch {
+    // ignore
+  }
+  return { ...process.env, TMUX_TMPDIR: dir };
+}
 
 export interface TmuxWorkspaceSpec {
   sessionName: string;
@@ -39,6 +54,7 @@ export class TmuxController {
     return execFileSync('tmux', [...this.socketArgs(), ...args], {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
+      env: buildTmuxEnv(this.tmuxSocketName),
     }).trim();
   }
 
@@ -156,7 +172,7 @@ export class TmuxController {
     const res = spawnSync(
       'tmux',
       [...this.socketArgs(), 'has-session', '-t', this.sessionName],
-      { stdio: 'ignore' },
+      { stdio: 'ignore', env: buildTmuxEnv(this.tmuxSocketName) },
     );
     return res.status === 0;
   }
@@ -177,6 +193,7 @@ export class TmuxController {
 
     const res = spawnSync('tmux', cmdArgs, {
       stdio: 'inherit',
+      env: buildTmuxEnv(this.tmuxSocketName),
     });
     return res.status ?? 0;
   }
@@ -185,7 +202,7 @@ export class TmuxController {
     spawnSync(
       'tmux',
       [...this.socketArgs(), 'kill-session', '-t', this.sessionName],
-      { stdio: 'ignore' },
+      { stdio: 'ignore', env: buildTmuxEnv(this.tmuxSocketName) },
     );
   }
 
@@ -193,6 +210,7 @@ export class TmuxController {
     if (!this.tmuxSocketName) return;
     spawnSync('tmux', ['-L', this.tmuxSocketName, 'kill-server'], {
       stdio: 'ignore',
+      env: buildTmuxEnv(this.tmuxSocketName),
     });
   }
 

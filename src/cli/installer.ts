@@ -40,17 +40,29 @@ export function installGlobalDevSquad(
   const mcpEntry = path.join(distRoot, 'mcp', 'server.js');
   const hookEntry = path.join(distRoot, 'hooks', 'handler.js');
 
-  // 1. Write ~/.local/bin/dev-squad pinned to /usr/bin/node
+  // 1. Write ~/.local/bin/dev-squad pinned to /usr/bin/node and ensure ~/.local/state/dev-squad/sessions exists
+  const localStateSessions = path.join(
+    homeDir,
+    '.local',
+    'state',
+    'dev-squad',
+    'sessions',
+  );
+  fs.mkdirSync(localStateSessions, { recursive: true, mode: 0o700 });
+
   const localBinDir = path.join(homeDir, '.local', 'bin');
   fs.mkdirSync(localBinDir, { recursive: true });
   const binWrapperPath = path.join(localBinDir, 'dev-squad');
 
   const wrapperScript = [
     `#!${nodeBinary}`,
-    `import(${JSON.stringify(`file://${cliEntry}`)}).catch((err) => {`,
-    `  console.error('[dev-squad] fatal startup error:', err);`,
-    `  process.exit(1);`,
-    `});`,
+    `import(${JSON.stringify(`file://${cliEntry}`)})`,
+    `  .then((mod) => mod.runCli())`,
+    `  .then((code) => { process.exitCode = code; })`,
+    `  .catch((err) => {`,
+    `    console.error('[dev-squad] fatal startup error:', err);`,
+    `    process.exit(1);`,
+    `  });`,
     '',
   ].join('\n');
 

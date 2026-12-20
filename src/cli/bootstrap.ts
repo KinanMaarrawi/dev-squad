@@ -17,7 +17,7 @@ import {
   buildDualAgentPrompt,
   getLineupProfiles,
 } from '../shared/protocol.js';
-import { TmuxController } from '../tmux/controller.js';
+import { TmuxController, buildTmuxEnv } from '../tmux/controller.js';
 import { injectPromptIntoPane } from '../tmux/injector.js';
 import { renderMissionControlHtml } from '../web/mission-control.js';
 import { locateBinary } from './doctor.js';
@@ -199,10 +199,19 @@ export async function launchSquadSession(
     }
   }
 
-  const baseEnv = {
+  const baseEnv: Record<string, string> = {
     DEV_SQUAD_SESSION_ID: sessionId,
     DEV_SQUAD_SOCKET: socketPath,
     DEV_SQUAD_LINEUP: options.lineup,
+    ...(process.env.DEV_SQUAD_STATE_DIR
+      ? { DEV_SQUAD_STATE_DIR: process.env.DEV_SQUAD_STATE_DIR }
+      : {}),
+    ...(process.env.DEV_SQUAD_RUNTIME_DIR
+      ? { DEV_SQUAD_RUNTIME_DIR: process.env.DEV_SQUAD_RUNTIME_DIR }
+      : {}),
+    ...(process.env.DEV_SQUAD_SIM_FAST
+      ? { DEV_SQUAD_SIM_FAST: process.env.DEV_SQUAD_SIM_FAST }
+      : {}),
   };
 
   let leftExec: string;
@@ -298,13 +307,17 @@ export async function launchSquadSession(
       : []),
   ].join(' ');
 
+  const cockpitEnvExports = Object.entries(baseEnv)
+    .map(([k, v]) => `${k}=${shellQuote(v)}`)
+    .join(' ');
+
   const tmux = new TmuxController(tmuxSessionName, options.tmuxSocketName);
   const panes = tmux.createThreePaneLayout({
     sessionName: tmuxSessionName,
     workspaceRoot,
     leftCommand,
     rightCommand,
-    cockpitCommand: `exec ${cockpitArgs}`,
+    cockpitCommand: `export ${cockpitEnvExports}; exec ${cockpitArgs}`,
     leftTitle: `[${profiles.claude.badge}] ${profiles.claude.displayName} — ${profiles.claude.roleTitle}`,
     rightTitle: `[${profiles.gemini.badge}] ${profiles.gemini.displayName} — ${profiles.gemini.roleTitle}`,
     cockpitTitle: `DEV-SQUAD COCKPIT · ${options.lineup.toUpperCase()}`,
@@ -393,7 +406,7 @@ export async function runEmbeddedCockpitHost(opts: {
         paneId: panes[agent],
         text,
         tmuxSocketName: opts.tmuxSocketName,
-        bracketed: opts.lineup !== 'demo',
+        bracketed: true,
       });
     }
   };
@@ -416,7 +429,7 @@ export async function runEmbeddedCockpitHost(opts: {
         paneId: panes[wakeReq.target],
         text: wakeReq.prompt,
         tmuxSocketName: opts.tmuxSocketName,
-        bracketed: opts.lineup !== 'demo',
+        bracketed: true,
       });
     },
     onUserDispatch: async ({ target, text }) => {
@@ -482,7 +495,10 @@ function controllerSelectPane(paneId: string, tmuxSocketName?: string): boolean 
       '-t',
       paneId,
     ];
-    return spawnSync('tmux', args, { stdio: 'ignore' }).status === 0;
+    return spawnSync('tmux', args, {
+      stdio: 'ignore',
+      env: buildTmuxEnv(tmuxSocketName),
+    }).status === 0;
   } catch {
     return false;
   }
