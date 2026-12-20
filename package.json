@@ -1,11 +1,28 @@
 {
   "name": "dev-squad",
   "version": "0.1.0",
-  "description": "Zero-dependency multi-agent tmux cockpit, Unix-socket broker, MCP blackboard, lifecycle hooks, and Web Mission Control for Claude Code & Antigravity.",
+  "description": "Zero-dependency multi-agent tmux cockpit, Unix-socket broker, MCP blackboard, Git Collision Radar, and Web Flight Deck for Claude Code & Antigravity.",
   "type": "module",
+  "license": "MIT",
   "bin": {
     "dev-squad": "./dist/src/cli/index.js"
   },
+  "files": [
+    "dist/src",
+    "scripts",
+    "README.md",
+    "AGENTS.md"
+  ],
+  "keywords": [
+    "claude-code",
+    "antigravity",
+    "multi-agent",
+    "mcp",
+    "tmux",
+    "tui",
+    "orchestrator",
+    "developer-tools"
+  ],
   "scripts": {
     "build": "tsc",
     "typecheck": "tsc --noEmit",
