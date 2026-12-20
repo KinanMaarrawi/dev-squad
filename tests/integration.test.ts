@@ -8,7 +8,10 @@ import { after, before, describe, it } from 'node:test';
 import { brokerRequest } from '../src/broker/server.js';
 import { launchSquadSession } from '../src/cli/bootstrap.js';
 import { runDoctor } from '../src/cli/doctor.js';
-import { installGlobalDevSquad } from '../src/cli/installer.js';
+import {
+  installGlobalDevSquad,
+  uninstallGlobalDevSquad,
+} from '../src/cli/installer.js';
 import { handleCockpitInput } from '../src/cockpit/commands.js';
 import { renderCockpitFrame, stripAnsi } from '../src/cockpit/render.js';
 import type { SessionSnapshot } from '../src/shared/protocol.js';
@@ -285,5 +288,57 @@ describe('dev-squad E2E integration: isolated tmux -L 3-pane workspace, Web Flig
       wrapperStdout.includes('Flight Deck'),
       'Expected global bin wrapper to invoke runCli() and print help',
     );
+
+    const unres = uninstallGlobalDevSquad({ homeDir: fakeHome });
+    assert.equal(unres.removedWrapper, true);
+    assert.equal(unres.removedPlugin, true);
+    assert.equal(unres.updatedGeminiConfig, true);
+    const afterUninstallCfg = JSON.parse(
+      fs.readFileSync(res.geminiConfigPath, 'utf8'),
+    ) as { plugins: Record<string, unknown> };
+    assert.equal('dev-squad' in afterUninstallCfg.plugins, false);
+    assert.equal('existing-plugin' in afterUninstallCfg.plugins, true);
+  });
+
+  it('packs a self-contained release tarball and installs cleanly on a simulated target machine via install.sh', () => {
+    const repoRoot = process.cwd();
+    execFileSync(process.execPath, [path.join(repoRoot, 'scripts', 'pack-release.mjs')], {
+      cwd: repoRoot,
+      stdio: 'ignore',
+    });
+
+    const tarball = path.join(repoRoot, 'release', 'dev-squad.tar.gz');
+    const shaFile = path.join(repoRoot, 'release', 'dev-squad.tar.gz.sha256');
+    assert.equal(fs.existsSync(tarball), true);
+    assert.equal(fs.existsSync(shaFile), true);
+
+    const remoteHome = path.join(tmpRoot, 'remote-machine-home');
+    fs.mkdirSync(remoteHome, { recursive: true });
+
+    const installOut = execFileSync(
+      'sh',
+      [path.join(repoRoot, 'scripts', 'install.sh')],
+      {
+        cwd: tmpRoot,
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          HOME: remoteHome,
+          DEV_SQUAD_TARBALL: tarball,
+          DEV_SQUAD_INSTALL_DIR: path.join(remoteHome, '.local', 'share', 'dev-squad'),
+        },
+      },
+    );
+    assert.ok(installOut.includes('Verified SHA-256 checksum'));
+
+    const remoteBin = path.join(remoteHome, '.local', 'bin', 'dev-squad');
+    assert.equal(fs.existsSync(remoteBin), true);
+
+    const doctorOut = execFileSync(remoteBin, ['doctor'], {
+      encoding: 'utf8',
+      env: { ...process.env, HOME: remoteHome },
+    });
+    assert.ok(doctorOut.includes('dev-squad doctor'));
+    assert.ok(doctorOut.includes('Ready!'));
   });
 });

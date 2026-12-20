@@ -72,22 +72,66 @@ flowchart TB
 
 ## Requirements & Installation
 
-- **Node.js `>= 22.0.0`**
-- **`tmux`** (`>= 3.1` recommended)
-- **Antigravity CLI (`agy`)** and/or **Claude Code CLI (`claude`)** (neither is required to run `dev-squad demo`)
+- **OS:** Linux or macOS
+- **Node.js `>= 22.0.0`** (e.g., `brew install node`, `dnf install nodejs`, `fnm install 22`, or `nvm install 22`)
+- **`tmux`** (`brew install tmux`, `sudo apt install tmux`, or `sudo dnf install tmux`)
+- **Antigravity CLI (`agy`)** and/or **Claude Code CLI (`claude`)** *(neither is required to run `dev-squad demo`)*
+
+Make sure `~/.local/bin` is on your `PATH` (add `export PATH="$HOME/.local/bin:$PATH"` to `~/.zshrc` or `~/.bashrc` if needed).
+
+### Option 1: One-Line Prebuilt Release Install (Recommended for Any Machine)
+
+Downloads the prebuilt zero-dependency GitHub Release archive (~35 KB), verifies its SHA-256 checksum, extracts to `~/.local/share/dev-squad`, installs `~/.local/bin/dev-squad`, and registers the Antigravity plugin—**no `git` or `npm install` required**:
 
 ```bash
-# 1. Install TypeScript build tooling, compile, and install globally
-npm install
-npm run install:global
+curl -fsSL https://raw.githubusercontent.com/KinanMaarrawi/dev-squad/main/scripts/install.sh | sh
 
-# 2. Verify binaries, socket path lengths, state store, and plugin wiring
+# Verify everything is ready:
 dev-squad doctor
 ```
 
-Make sure `~/.local/bin` is on your `PATH`. `npm run install:global` (or `dev-squad install`) performs two non-destructive actions:
-1. Installs `~/.local/bin/dev-squad` pinned to `/usr/bin/node` so target-repo `nvm`, `fnm`, or `.venv` environments can never break the orchestrator.
-2. Installs the `dev-squad` plugin into `~/.gemini/config/plugins/dev-squad/` (`plugin.json`, `mcp_config.json`, `hooks.json`) and enables `"dev-squad": { "enabled": true }` in `~/.gemini/config/config.json` without altering existing settings. (Outside an active `dev-squad` session, all hooks and MCP calls fail open in `<2ms` as clean no-ops.)
+To pin a specific release version:
+```bash
+curl -fsSL https://raw.githubusercontent.com/KinanMaarrawi/dev-squad/main/scripts/install.sh | DEV_SQUAD_VERSION=v0.1.0 sh
+```
+
+### Option 2: Download Release Tarball Manually (or Airgapped / Offline Install)
+
+Download `dev-squad.tar.gz` (and optional `dev-squad.tar.gz.sha256`) from [**GitHub Releases**](https://github.com/KinanMaarrawi/dev-squad/releases), copy it to the target machine, and run:
+
+```bash
+# Either install via the bundled installer script:
+tar -xzf dev-squad.tar.gz
+DEV_SQUAD_TARBALL=./dev-squad.tar.gz sh ./dev-squad/scripts/install.sh
+
+# Or extract directly anywhere you keep tools and run install.mjs:
+mkdir -p ~/.local/share && tar -xzf dev-squad.tar.gz -C ~/.local/share
+node ~/.local/share/dev-squad/scripts/install.mjs
+```
+
+### Option 3: Install from Source (Contributors & Local Hacking)
+
+```bash
+git clone https://github.com/KinanMaarrawi/dev-squad.git ~/.local/share/dev-squad
+cd ~/.local/share/dev-squad
+npm install
+npm run install:global
+dev-squad doctor
+```
+
+### Updating & Uninstalling
+
+- **Update:** Re-run the 1-line `curl ... | sh` command above (or `git pull && npm run install:global` if installed from source).
+- **Uninstall:**
+  ```bash
+  dev-squad uninstall           # Removes ~/.local/bin/dev-squad and Antigravity plugin cleanly
+  dev-squad uninstall --purge   # Also removes ~/.local/share/dev-squad and saved session state
+  ```
+
+### What the Installer Configures
+
+1. Writes `~/.local/bin/dev-squad` pinned to a verified Node 22+ binary on that machine (`/usr/bin/node`, `/opt/homebrew/bin/node`, `/usr/local/bin/node`, or active `nvm`/`fnm`/`mise` binary) so target-repo `.nvmrc` or `.venv` activations never break `dev-squad`.
+2. Installs `~/.gemini/config/plugins/dev-squad/` (`plugin.json`, `mcp_config.json`, `hooks.json`) and merges `"dev-squad": { "enabled": true }` non-destructively into `~/.gemini/config/config.json`. Outside an active `dev-squad` session, all hooks and MCP calls fail open in `<2ms` as clean no-ops.
 
 ---
 
@@ -226,6 +270,7 @@ Usage:
   dev-squad attach            Re-attach to the active tmux squad session for this workspace
   dev-squad stop [--all]      Cleanly stop active dev-squad session(s)
   dev-squad install           Install ~/.local/bin/dev-squad and ~/.gemini/config/plugins/dev-squad
+  dev-squad uninstall [--purge] Remove global CLI wrapper & plugin (--purge removes install/session dirs)
   dev-squad doctor            Verify Node 22, tmux, claude, agy, socket paths & plugin setup
 
 Launch Options:
@@ -265,4 +310,5 @@ dev-squad/
 ```bash
 npm run typecheck     # Strict TypeScript check (tsc --noEmit)
 npm test              # Build + run unit & isolated tmux -L E2E integration suites
+npm run release:pack  # Build release/dev-squad-v*.tar.gz + SHA-256 checksums
 ```

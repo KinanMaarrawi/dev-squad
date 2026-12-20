@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -16,15 +17,58 @@ export interface InstallResult {
   nodeBinary: string;
 }
 
+export interface UninstallOptions {
+  homeDir?: string;
+  purgeState?: boolean;
+}
+
+export interface UninstallResult {
+  removedWrapper: boolean;
+  removedPlugin: boolean;
+  updatedGeminiConfig: boolean;
+  purgedDirs: string[];
+}
+
 export function resolveDistRoot(): string {
   const here = path.dirname(fileURLToPath(import.meta.url));
-  // here is <repo>/dist/cli (or <repo>/src/cli)
   return path.resolve(here, '..');
 }
 
+function isNode22OrNewer(binaryPath: string): boolean {
+  try {
+    if (!fs.existsSync(binaryPath)) return false;
+    const res = spawnSync(
+      binaryPath,
+      ['-p', 'process.versions.node.split(".")[0]'],
+      {
+        encoding: 'utf8',
+        timeout: 1500,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      },
+    );
+    if (res.status !== 0) return false;
+    const major = Number(res.stdout.trim());
+    return Number.isFinite(major) && major >= 22;
+  } catch {
+    return false;
+  }
+}
+
 export function resolvePinnedNodeBinary(): string {
-  if (fs.existsSync('/usr/bin/node')) {
-    return '/usr/bin/node';
+  if (process.env.NODE_BINARY && isNode22OrNewer(process.env.NODE_BINARY)) {
+    return process.env.NODE_BINARY;
+  }
+  // Prefer stable OS / Homebrew locations ONLY if they actually provide Node >= 22.
+  // Otherwise fall back to process.execPath (e.g. nvm, fnm, mise, volta, Nix).
+  const stableCandidates = [
+    '/usr/bin/node',
+    '/opt/homebrew/bin/node',
+    '/usr/local/bin/node',
+  ];
+  for (const candidate of stableCandidates) {
+    if (isNode22OrNewer(candidate)) {
+      return candidate;
+    }
   }
   return process.execPath;
 }
@@ -40,7 +84,7 @@ export function installGlobalDevSquad(
   const mcpEntry = path.join(distRoot, 'mcp', 'server.js');
   const hookEntry = path.join(distRoot, 'hooks', 'handler.js');
 
-  // 1. Write ~/.local/bin/dev-squad pinned to /usr/bin/node and ensure ~/.local/state/dev-squad/sessions exists
+  // 1. Pre-create ~/.local/state/dev-squad/sessions and write ~/.local/bin/dev-squad
   const localStateSessions = path.join(
     homeDir,
     '.local',
@@ -140,7 +184,6 @@ export function installGlobalDevSquad(
         existingConfig = parsed as Record<string, unknown>;
       }
     } catch {
-      // Back up corrupted file rather than clobbering silently
       fs.copyFileSync(
         geminiConfigPath,
         `${geminiConfigPath}.bak.${Date.now()}`,
@@ -171,5 +214,73 @@ export function installGlobalDevSquad(
     pluginDir,
     geminiConfigPath,
     nodeBinary,
+  };
+}
+
+export function uninstallGlobalDevSquad(
+  options: UninstallOptions = {},
+): UninstallResult {
+  const homeDir = options.homeDir ?? os.homedir();
+  const binWrapperPath = path.join(homeDir, '.local', 'bin', 'dev-squad');
+  const geminiConfigRoot = path.join(homeDir, '.gemini', 'config');
+  const pluginDir = path.join(geminiConfigRoot, 'plugins', 'dev-squad');
+  const geminiConfigPath = path.join(geminiConfigRoot, 'config.json');
+
+  let removedWrapper = false;
+  if (fs.existsSync(binWrapperPath)) {
+    fs.unlinkSync(binWrapperPath);
+    removedWrapper = true;
+  }
+
+  let removedPlugin = false;
+  if (fs.existsSync(pluginDir)) {
+    fs.rmSync(pluginDir, { recursive: true, force: true });
+    removedPlugin = true;
+  }
+
+  let updatedGeminiConfig = false;
+  if (fs.existsSync(geminiConfigPath)) {
+    try {
+      const parsed = JSON.parse(
+        fs.readFileSync(geminiConfigPath, 'utf8'),
+      ) as Record<string, unknown>;
+      if (
+        parsed &&
+        typeof parsed === 'object' &&
+        parsed.plugins &&
+        typeof parsed.plugins === 'object' &&
+        !Array.isArray(parsed.plugins) &&
+        'dev-squad' in (parsed.plugins as Record<string, unknown>)
+      ) {
+        delete (parsed.plugins as Record<string, unknown>)['dev-squad'];
+        fs.writeFileSync(
+          geminiConfigPath,
+          `${JSON.stringify(parsed, null, 2)}\n`,
+        );
+        updatedGeminiConfig = true;
+      }
+    } catch {
+      // ignore unreadable config on uninstall
+    }
+  }
+
+  const purgedDirs: string[] = [];
+  if (options.purgeState) {
+    for (const dir of [
+      path.join(homeDir, '.local', 'state', 'dev-squad'),
+      path.join(homeDir, '.local', 'share', 'dev-squad'),
+    ]) {
+      if (fs.existsSync(dir)) {
+        fs.rmSync(dir, { recursive: true, force: true });
+        purgedDirs.push(dir);
+      }
+    }
+  }
+
+  return {
+    removedWrapper,
+    removedPlugin,
+    updatedGeminiConfig,
+    purgedDirs,
   };
 }

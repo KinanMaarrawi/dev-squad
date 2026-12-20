@@ -36,11 +36,23 @@ export function getSessionDir(sessionId: string): string {
 }
 
 export function getRuntimeDir(): string {
-  const dir =
-    process.env.DEV_SQUAD_RUNTIME_DIR ||
-    (process.env.XDG_RUNTIME_DIR
-      ? path.join(process.env.XDG_RUNTIME_DIR, 'dev-squad')
-      : path.join(os.tmpdir(), `dev-squad-${process.getuid?.() ?? 0}`));
+  let dir: string;
+  if (process.env.DEV_SQUAD_RUNTIME_DIR) {
+    dir = process.env.DEV_SQUAD_RUNTIME_DIR;
+  } else if (
+    process.env.XDG_RUNTIME_DIR &&
+    process.env.XDG_RUNTIME_DIR.length < 64
+  ) {
+    dir = path.join(process.env.XDG_RUNTIME_DIR, 'dev-squad');
+  } else {
+    const uid = process.getuid?.() ?? 0;
+    const osTmpCandidate = path.join(os.tmpdir(), `dev-squad-${uid}`);
+    // On macOS os.tmpdir() is /var/folders/.../T (~50 chars); prefer /tmp if shorter so sockets stay << 104 bytes
+    dir =
+      osTmpCandidate.length > 56 && fs.existsSync('/tmp')
+        ? path.join('/tmp', `dev-squad-${uid}`)
+        : osTmpCandidate;
+  }
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   return dir;
 }

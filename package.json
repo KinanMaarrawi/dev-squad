@@ -4,6 +4,14 @@
   "description": "Zero-dependency multi-agent tmux cockpit, Unix-socket broker, MCP blackboard, Git Collision Radar, and Web Flight Deck for Claude Code & Antigravity.",
   "type": "module",
   "license": "MIT",
+  "homepage": "https://github.com/KinanMaarrawi/dev-squad#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/KinanMaarrawi/dev-squad.git"
+  },
+  "bugs": {
+    "url": "https://github.com/KinanMaarrawi/dev-squad/issues"
+  },
   "bin": {
     "dev-squad": "./dist/src/cli/index.js"
   },
@@ -29,6 +37,7 @@
     "typecheck": "tsc --noEmit",
     "test": "npm run build && node --test dist/tests/*.test.js",
     "install:global": "npm run build && node scripts/install.mjs",
+    "release:pack": "npm run build && node scripts/pack-release.mjs",
     "demo": "npm run build && node dist/src/cli/index.js demo"
   },
   "engines": {

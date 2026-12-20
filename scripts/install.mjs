@@ -1,4 +1,4 @@
-#!/usr/bin/node
+#!/usr/bin/env node
 import { installGlobalDevSquad } from '../dist/src/cli/installer.js';
 
 const res = installGlobalDevSquad();

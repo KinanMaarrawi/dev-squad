@@ -1,4 +1,4 @@
-#!/usr/bin/node
+#!/usr/bin/env node
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { brokerRequest } from '../broker/server.js';
@@ -7,7 +7,10 @@ import type { SessionSnapshot, SquadLineup } from '../shared/protocol.js';
 import { TmuxController } from '../tmux/controller.js';
 import { launchSquadSession, runEmbeddedCockpitHost } from './bootstrap.js';
 import { formatDoctorReport, runDoctor } from './doctor.js';
-import { installGlobalDevSquad } from './installer.js';
+import {
+  installGlobalDevSquad,
+  uninstallGlobalDevSquad,
+} from './installer.js';
 import { runSimulatedAgent } from './sim-agent.js';
 
 function printHelp(): void {
@@ -21,6 +24,7 @@ Usage:
   dev-squad attach            Re-attach to the active tmux squad session for this workspace
   dev-squad stop [--all]      Cleanly stop active dev-squad session(s)
   dev-squad install           Install ~/.local/bin/dev-squad and ~/.gemini/config/plugins/dev-squad
+  dev-squad uninstall [--purge] Remove global CLI wrapper & plugin (--purge removes saved sessions/install dir)
   dev-squad doctor            Verify Node 22, tmux, claude, agy, socket paths & plugin setup
 
 Launch Options:
@@ -215,6 +219,18 @@ export async function runCli(argv: string[] = process.argv.slice(2)): Promise<nu
     console.log(`  CLI wrapper : ${res.binWrapperPath} (pinned to ${res.nodeBinary})`);
     console.log(`  AGY plugin  : ${res.pluginDir}`);
     console.log(`  AGY config  : ${res.geminiConfigPath}`);
+    return 0;
+  }
+
+  if (first === 'uninstall') {
+    const purge = hasFlag(argv, '--purge');
+    const res = uninstallGlobalDevSquad({ purgeState: purge });
+    console.log('✓ Uninstalled dev-squad global hooks & wrapper:');
+    console.log(`  CLI wrapper removed : ${res.removedWrapper}`);
+    console.log(`  AGY plugin removed  : ${res.removedPlugin}`);
+    if (res.purgedDirs.length > 0) {
+      console.log(`  Purged directories  : ${res.purgedDirs.join(', ')}`);
+    }
     return 0;
   }
 
