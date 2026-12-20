@@ -19,6 +19,12 @@ const C = {
   gray: '\x1b[38;5;245m',
 };
 
+function goalOf(promptText: string): string {
+  const goal = promptText.match(/Feature Goal:\s*(.+)/);
+  if (goal?.[1]) return goal[1].trim();
+  return promptText.split('\n')[0]?.trim() ?? promptText;
+}
+
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -229,7 +235,7 @@ export async function runSimulatedAgent(opts: {
         await brokerRequest(socketPath!, 'POST', '/board', {
           author: 'claude',
           kind: 'contract',
-          title: `Shared Contract for: ${promptText.slice(0, 44)}`,
+          title: `Shared Contract for: ${goalOf(promptText).slice(0, 44)}`,
           detail: 'Pinned strict TypeScript types & Unix-socket JSON routes.',
           status: 'agreed',
           files: defaultScope,
@@ -244,7 +250,7 @@ export async function runSimulatedAgent(opts: {
           from: 'claude',
           to: 'gemini',
           kind: 'handoff',
-          summary: `Core contract ready for "${promptText.slice(0, 42)}"`,
+          summary: `Core contract ready for "${goalOf(promptText).slice(0, 48)}"`,
           body: 'Published shared contract to Squad Blackboard and claimed Core scope. Ready for Surface wiring & E2E verification.',
           filesChanged: defaultScope,
         });
@@ -316,7 +322,7 @@ export async function runSimulatedAgent(opts: {
         queue.push(combined);
         void drainQueue();
       }
-    }, 45);
+    }, 250);
   };
 
   const rl = readline.createInterface({

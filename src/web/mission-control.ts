@@ -15,6 +15,7 @@ export function renderMissionControlHtml(initialSnapshot: SessionSnapshot): stri
   <title>dev-squad · Flight Deck (${initialSnapshot.sessionId})</title>
   <style>
     :root {
+      color-scheme: dark;
       --deck-canvas: #0b0d10;
       --deck-panel: #11141a;
       --deck-raised: #161b23;
@@ -46,6 +47,8 @@ export function renderMissionControlHtml(initialSnapshot: SessionSnapshot): stri
 
     * {
       box-sizing: border-box;
+      scrollbar-width: thin;
+      scrollbar-color: #2a313d transparent;
     }
 
     html, body {
