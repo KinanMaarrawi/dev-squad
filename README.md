@@ -4,27 +4,13 @@
 
 `dev-squad` launches real native coding-agent TUIs side-by-side on any repository with a raw-mode ANSI **Squad Cockpit** at the bottom and a live **Flight Deck Web Mission Control** in your browser—while writing **zero tracking or config files** into your target repository.
 
-```text
-╭──────────────────────────────┬──────────────────────────────╮
-│ [CLAUDE] Claude              │ [AGY] Gemini                 │
-│ Core, Backend & Domain Logic │ Surface, Tooling & Verify    │
-│                              │                              │
-│  (real native claude TUI —   │  (real native agy TUI —      │
-│   click in anytime for tool  │   embedded --no-server with  │
-│   approvals or /commands)    │   MCP tools & Stop hooks)    │
-├──────────────────────────────┴──────────────────────────────┤
-│ ◆ DEV-SQUAD my-repo:main │ CLAUDE+AGY │ HOPS ●●○○ 2/4 [AUTO]│
-│ Claude ● IDLE (2 claims) │ Gemini ◉ BUSY (3 claims) │ ✓ CLEAN│
-│ ─────────────────────────┼──────────────────────────────────│
-│ 21:14 CLAUDE→GEMINI      │ GIT COLLISION RADAR              │
-│   [handoff] Auth schema  │ ▪ Claude: src/auth, src/db       │
-│   ↳ files: src/auth.ts   │ ▪ Gemini: src/ui, tests/e2e.ts   │
-│ 21:15 ★ SYSTEM           │ ──────────────────────────────── │
-│   Playbook /split active │ SQUAD BLACKBOARD (2)             │
-│                          │ ◈ [contract] Session Token API   │
-│ [@BOTH ▸] /duel Redis vs Postgres session store_            │
-╰─────────────────────────────────────────────────────────────╯
-```
+![dev-squad 3-pane tmux workspace: two agents side-by-side with the Squad Cockpit below, showing a live /split playbook, auto-relay hops, and the Git Collision Radar](assets/tmux-workspace.png)
+
+<p align="center"><sub>A real <code>dev-squad demo</code> session right after <code>/split</code>: Core claims scope, posts a contract, and hands off to Surface, which wakes on its own, verifies, and replies. The Cockpit tracks relay hops (2/4) and flags unclaimed dirty files.</sub></p>
+
+![Flight Deck Web Mission Control showing agent status cards, the auto-relay hop circuit, the peer packet stream, the Git Territory and Collision Radar, and the Shared Squad Blackboard](assets/web-flight-deck.png)
+
+<p align="center"><sub>The same session in the Flight Deck web dashboard, served on localhost over SSE.</sub></p>
 
 ---
 
@@ -311,4 +297,5 @@ dev-squad/
 npm run typecheck     # Strict TypeScript check (tsc --noEmit)
 npm test              # Build + run unit & isolated tmux -L E2E integration suites
 npm run release:pack  # Build release/dev-squad-v*.tar.gz + SHA-256 checksums
+npm run screenshots   # Regenerate assets/*.png from a live demo session (needs tmux, Firefox, ImageMagick)
 ```

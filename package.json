@@ -38,6 +38,7 @@
     "test": "npm run build && node --test dist/tests/*.test.js",
     "install:global": "npm run build && node scripts/install.mjs",
     "release:pack": "npm run build && node scripts/pack-release.mjs",
+    "screenshots": "npm run build && node scripts/capture-screenshots.mjs",
     "demo": "npm run build && node dist/src/cli/index.js demo"
   },
   "engines": {
