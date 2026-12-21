@@ -10,15 +10,37 @@ import { brokerRequest, startBrokerServer } from '../src/broker/server.js';
 import type { PollStopResult } from '../src/broker/relay.js';
 import { runHookCli } from '../src/hooks/handler.js';
 import { runMcpStdioServer } from '../src/mcp/server.js';
+import { resolveActiveSession } from '../src/shared/paths.js';
+import { executePlaybook } from '../src/shared/playbooks.js';
 import { scanGitRadar } from '../src/shared/git-radar.js';
 import {
   type AgentState,
   type BoardItem,
+  type PaneProbe,
   type PeerMessage,
   type RelayState,
   type SessionSnapshot,
   type WakeRequest,
+  pathsOverlap,
 } from '../src/shared/protocol.js';
+import { TmuxController, buildTmuxEnv } from '../src/tmux/controller.js';
+import { classifyPaneScreen, injectPromptIntoPane, probePane } from '../src/tmux/injector.js';
+import { buildClaudeHookSettings } from '../src/hooks/claude-settings.js';
+import { COMMANDS, completeCommand, findCommand, tokenizeInput } from '../src/shared/commands.js';
+
+async function signIn(loginUrl: string): Promise<string> {
+  const res = await fetch(loginUrl);
+  assert.equal(res.status, 200);
+  return res.headers.get('set-cookie')!.split(';')[0]!;
+}
+
+async function until(check: () => boolean, what: string): Promise<void> {
+  for (let i = 0; i < 150; i++) {
+    if (check()) return;
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  assert.fail(`Timed out waiting for: ${what}`);
+}
 
 describe('dev-squad core: broker, relay, quota-shield, radar, MCP, and hooks', () => {
   let tmpRoot: string;
@@ -277,6 +299,11 @@ describe('dev-squad core: broker, relay, quota-shield, radar, MCP, and hooks', (
       assert.equal(shielded.wakeTriggered, false);
       assert.equal(shielded.relay.pausedReason, 'quota_shield_active');
 
+      // Claude was woken by hop 4; it must report idle again before the next wake.
+      await brokerRequest(broker.socketPath, 'POST', '/agents/status', {
+        agent: 'claude',
+        status: 'idle',
+      });
       const reviewWake = await brokerRequest<{ wakeTriggered: boolean; relay: RelayState }>(
         broker.socketPath,
         'POST',
@@ -572,5 +599,579 @@ describe('dev-squad core: broker, relay, quota-shield, radar, MCP, and hooks', (
     } finally {
       await broker.close();
     }
+  });
+
+  const post = <T>(broker: { socketPath: string }, route: string, body: unknown): Promise<T> =>
+    brokerRequest<T>(broker.socketPath, 'POST', route, body);
+
+  const callTool = async (
+    broker: { socketPath: string },
+    sessionId: string,
+    agent: 'claude' | 'gemini',
+    name: string,
+    args: Record<string, unknown>,
+  ): Promise<{ isError: boolean; text: string }> => {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const reply = new Promise<string>((resolve) => {
+      let buf = '';
+      output.on('data', (chunk: Buffer) => {
+        buf += chunk.toString('utf8');
+        if (buf.includes('\n')) resolve(buf);
+      });
+    });
+    const server = runMcpStdioServer({
+      agent,
+      sessionId,
+      socketPath: broker.socketPath,
+      input,
+      output,
+    });
+    input.write(
+      `${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } })}\n`,
+    );
+    const { result } = JSON.parse(await reply) as {
+      result: { isError: boolean; content: Array<{ text: string }> };
+    };
+    input.end();
+    await server;
+    return { isError: result.isError, text: result.content[0]!.text };
+  };
+
+  it('rejects cross-site, rebound and malformed web requests without crashing', async () => {
+    const dispatched: string[] = [];
+    let delivered = true;
+    const broker = await startBrokerServer({
+      sessionId: 'core-web-5',
+      workspaceRoot: tmpRoot,
+      tmuxSessionName: 't',
+      enableWebPort: true,
+      onUserDispatch: async ({ text }) => {
+        dispatched.push(text);
+        return delivered ? { delivered } : { delivered, reason: 'pane is gone' };
+      },
+    });
+    const { port, host } = new URL(broker.webUrl!);
+    const Cookie = await signIn(broker.createWebLoginUrl()!);
+    const request = (
+      method: string,
+      route: string,
+      headers: Record<string, string>,
+      body?: string,
+    ): Promise<number> =>
+      new Promise((resolve, reject) => {
+        const req = http.request(
+          { host: '127.0.0.1', port, method, path: route, headers: { Cookie, ...headers } },
+          (res) => {
+            res.resume();
+            res.on('end', () => resolve(res.statusCode ?? 0));
+          },
+        );
+        req.on('error', reject);
+        req.end(body);
+      });
+    const prompt = JSON.stringify({ target: 'claude', text: 'hi', dispatchWake: true });
+    const json = { 'Content-Type': 'application/json' };
+
+    try {
+      assert.equal(await request('GET', '/snapshot', { Host: `evil.example:${port}` }), 403);
+      assert.equal(
+        await request('POST', '/messages/user', { Host: host, Origin: 'https://evil.example', ...json }, prompt),
+        403,
+      );
+      assert.equal(
+        await request('POST', '/messages/user', { Host: host, 'Content-Type': 'text/plain' }, prompt),
+        415,
+      );
+      assert.deepEqual(dispatched, []);
+
+      assert.equal(await request('GET', '//', { Host: host }), 400);
+      assert.equal(await request('POST', '/board', { Host: host, ...json }, '{oops'), 400);
+
+      assert.equal(
+        await request('POST', '/messages/user', { Host: host, Origin: `http://${host}`, ...json }, prompt),
+        200,
+      );
+      assert.deepEqual(dispatched, ['hi']);
+
+      delivered = false;
+      broker.store.setAgentStatus('claude', 'idle');
+      await brokerRequest(broker.socketPath, 'POST', '/agents/status', { agent: 'claude', status: 'idle' });
+      assert.equal(await request('POST', '/messages/user', { Host: host, ...json }, prompt), 502);
+    } finally {
+      await broker.close();
+    }
+  });
+
+  it('keeps omitted board fields on update and reports rejected tool calls as errors', async () => {
+    const broker = await startBrokerServer({
+      sessionId: 'core-board-6',
+      workspaceRoot: tmpRoot,
+      tmuxSessionName: 't',
+    });
+    const call = (name: string, args: Record<string, unknown>) =>
+      callTool(broker, 'core-board-6', 'claude', name, args);
+    try {
+      await call('squad_board', { action: 'upsert', id: 'c1', kind: 'contract', title: 'API', detail: 'type X = 1' });
+      const update = await call('squad_board', { action: 'upsert', id: 'c1', status: 'agreed' });
+      const { updated } = JSON.parse(update.text) as { updated: BoardItem };
+      assert.deepEqual(
+        [updated.kind, updated.title, updated.detail, updated.status],
+        ['contract', 'API', 'type X = 1', 'agreed'],
+      );
+
+      const missing = await call('squad_board', { action: 'upsert', id: 'nope', status: 'done' });
+      assert.equal(missing.isError, true);
+      const badKind = await call('peer_send', { kind: 'bogus', summary: 's', body: 'b' });
+      assert.equal(badKind.isError, true);
+      assert.match(badKind.text, /Invalid peer message kind/);
+    } finally {
+      await broker.close();
+    }
+  });
+
+  it('delivers held messages on resume, wakes once per burst, and tracks reads per agent', async () => {
+    const wakes: WakeRequest[] = [];
+    const broker = await startBrokerServer({
+      sessionId: 'core-pending-7',
+      workspaceRoot: tmpRoot,
+      tmuxSessionName: 't',
+      onWakeAgent: async (req) => {
+        wakes.push(req);
+        return { delivered: true };
+      },
+    });
+    const send = (summary: string) =>
+      post(broker, '/messages/peer', { from: 'claude', to: 'gemini', kind: 'status', summary, body: '' });
+    const idle = () => post(broker, '/agents/status', { agent: 'gemini', status: 'idle' });
+    const unread = async (agent: string) =>
+      (await post<{ messages: PeerMessage[] }>(broker, '/inbox', { agent, unreadOnly: true })).messages;
+
+    try {
+      await idle();
+      await post(broker, '/relay/config', { enabled: false });
+      const held = await callTool(broker, 'core-pending-7', 'claude', 'peer_send', {
+        kind: 'status',
+        summary: 'held',
+        body: '',
+      });
+      assert.match(held.text, /auto-relay is paused/);
+      assert.equal(wakes.length, 0);
+      await post(broker, '/relay/config', { enabled: true, resetHops: true });
+      assert.equal(wakes.length, 1);
+
+      await idle();
+      wakes.length = 0;
+      await Promise.all([send('one'), send('two'), send('three')]);
+      assert.equal(wakes.length, 1);
+
+      // Whatever missed the wake is delivered by the Stop hook.
+      const stop = await post<PollStopResult>(broker, '/relay/poll-stop', { agent: 'gemini' });
+      assert.equal(stop.shouldContinue, true);
+      assert.equal(stop.messages?.length, 2);
+
+      await post(broker, '/messages/user', { target: 'both', text: 'hello both' });
+      assert.ok((await unread('claude')).some((m) => m.body === 'hello both'));
+      assert.ok((await unread('gemini')).some((m) => m.body === 'hello both'));
+      assert.equal((await unread('gemini')).length, 0);
+    } finally {
+      await broker.close();
+    }
+  });
+
+  it('delivers through a continued Stop, ignores compaction, and answers while git is slow', async () => {
+    const slowBin = fs.mkdtempSync(path.join(tmpRoot, 'slow-git-'));
+    fs.writeFileSync(path.join(slowBin, 'git'), '#!/bin/sh\nsleep 2\nexit 1\n', { mode: 0o755 });
+    const origPath = process.env.PATH;
+    process.env.PATH = `${slowBin}${path.delimiter}${origPath}`;
+    const broker = await startBrokerServer({
+      sessionId: 'core-slow-8',
+      workspaceRoot: tmpRoot,
+      tmuxSessionName: 't',
+    });
+    const sse = http.request({ socketPath: broker.socketPath, path: '/events' }, (res) => res.resume());
+    sse.on('error', () => {});
+    sse.end();
+    const hook = async (event: string, stdin: Record<string, unknown>) => {
+      let out = '';
+      await runHookCli(['--platform', 'claude', '--event', event], {
+        stdinText: JSON.stringify(stdin),
+        writeStdout: (s) => {
+          out += s;
+        },
+        env: { DEV_SQUAD_SESSION_ID: 'core-slow-8', DEV_SQUAD_SOCKET: broker.socketPath },
+      });
+      return JSON.parse(out) as { decision?: string; reason?: string };
+    };
+    try {
+      await hook('UserPromptSubmit', {});
+      await hook('SessionStart', { source: 'compact' });
+      assert.equal(broker.getSnapshot().agents.claude.status, 'busy');
+
+      await post(broker, '/messages/peer', { from: 'gemini', to: 'claude', kind: 'handoff', summary: 'IMPORTANT', body: '' });
+      const started = Date.now();
+      const result = await hook('Stop', { stop_hook_active: true });
+      assert.equal(result.decision, 'block');
+      assert.match(result.reason ?? '', /IMPORTANT/);
+      assert.ok(Date.now() - started < 1000, 'Stop hook must not wait for git');
+    } finally {
+      process.env.PATH = origPath;
+      sse.destroy();
+      await broker.close();
+    }
+  });
+
+  it('matches globs, absolute claims, renames and subdirectory workspaces on the radar', async () => {
+    assert.equal(pathsOverlap('src/**/*.ts', 'src/a.ts'), true);
+    assert.equal(pathsOverlap('src/**/*.ts', 'src/a/b.ts'), true);
+    assert.equal(pathsOverlap('src/*.ts', 'src/a.css'), false);
+    assert.equal(pathsOverlap('src/**', 'src/a/b.ts'), true);
+    assert.equal(pathsOverlap('src/*.ts', 'src'), true);
+    assert.equal(pathsOverlap('src/*.ts', 'tests/*.ts'), false);
+    assert.equal(pathsOverlap('.', 'anything/here.ts'), true);
+    assert.equal(pathsOverlap('app/[id]/page.tsx', 'app/i/page.tsx'), false);
+    assert.equal(pathsOverlap('src/a', 'src/ab'), false);
+
+    const repo = fs.realpathSync(fs.mkdtempSync(path.join(tmpRoot, 'subdir-git-')));
+    const git = (...args: string[]) =>
+      execFileSync('git', ['-c', 'user.name=T', '-c', 'user.email=t@example.com', ...args], { cwd: repo, stdio: 'ignore' });
+    const pkg = path.join(repo, 'pkg');
+    fs.mkdirSync(pkg);
+    fs.writeFileSync(path.join(pkg, 'old.ts'), 'export const something = 1;\n');
+    git('init', '-b', 'main');
+    git('add', '.');
+    git('commit', '-m', 'init');
+    git('mv', 'pkg/old.ts', 'pkg/new é.ts');
+    fs.writeFileSync(path.join(repo, 'outside.ts'), 'x');
+
+    const broker = await startBrokerServer({ sessionId: 'core-sub-9', workspaceRoot: pkg, tmuxSessionName: 't' });
+    try {
+      await post(broker, '/agents/claim', { agent: 'claude', files: [path.join(pkg, 'new é.ts')] });
+      const { radar } = await brokerRequest<{ radar: NonNullable<SessionSnapshot['radar']> }>(
+        broker.socketPath,
+        'GET',
+        '/radar',
+      );
+      assert.deepEqual(
+        radar.dirtyFiles.map((f) => [f.path, f.state]).sort(),
+        [['../outside.ts', 'unclaimed'], ['new é.ts', 'claimed']],
+      );
+    } finally {
+      await broker.close();
+    }
+  });
+
+  it('never attaches to another session when the named one is gone', async () => {
+    const broker = await startBrokerServer({ sessionId: 'core-live-10', workspaceRoot: tmpRoot, tmuxSessionName: 't' });
+    try {
+      assert.equal(resolveActiveSession({ workspaceRoot: tmpRoot })?.sessionId, 'core-live-10');
+      assert.equal(resolveActiveSession({ sessionId: 'core-dead', workspaceRoot: tmpRoot }), null);
+    } finally {
+      await broker.close();
+    }
+  });
+
+  it('reports playbooks that did not reach an agent and hands the baton the requested way', async () => {
+    const broker = await startBrokerServer({ sessionId: 'core-baton-11', workspaceRoot: tmpRoot, tmuxSessionName: 't' });
+    const targets: string[] = [];
+    try {
+      const outcome = await executePlaybook(
+        {
+          socketPath: broker.socketPath,
+          dispatchToAgent: async (target) => {
+            targets.push(target);
+            return { delivered: false, reason: 'pane is gone' };
+          },
+        },
+        'baton',
+        '@claude finish the tests',
+      );
+      assert.deepEqual(targets, ['claude']);
+      assert.equal(outcome.ok, false);
+      assert.match(outcome.summary, /pane is gone/);
+    } finally {
+      await broker.close();
+    }
+  });
+
+  it('builds the layout under base-index 1 and serialises concurrent pastes', async () => {
+    const socketName = `dsq-core-${process.pid}`;
+    const tmux = new TmuxController('dsq-base-index', socketName);
+    const origHome = process.env.HOME;
+    const origXdg = process.env.XDG_CONFIG_HOME;
+    const home = fs.mkdtempSync(path.join(tmpRoot, 'tmux-home-'));
+    fs.writeFileSync(path.join(home, '.tmux.conf'), 'set -g base-index 1\nset -g pane-base-index 1\n');
+    process.env.HOME = home;
+    process.env.XDG_CONFIG_HOME = home;
+    try {
+      const panes = tmux.createThreePaneLayout({
+        sessionName: 'dsq-base-index',
+        workspaceRoot: tmpRoot,
+        leftCommand: 'exec cat',
+        rightCommand: 'exec cat',
+        cockpitCommand: 'exec cat',
+        leftTitle: 'l',
+        rightTitle: 'r',
+        cockpitTitle: 'c',
+      });
+      const results = await Promise.all(
+        ['AAA', 'B\x1b[201~BB'].map((text) =>
+          injectPromptIntoPane({ paneId: panes.claude, text, tmuxSocketName: socketName }),
+        ),
+      );
+      assert.ok(results.every((r) => r.delivered));
+      await new Promise((r) => setTimeout(r, 150));
+      const lines = tmux.capturePane(panes.claude).split('\n').filter(Boolean);
+      assert.deepEqual(lines, ['AAA', 'AAA', 'B[201~BB', 'B[201~BB']);
+
+      // Scrolled back, Enter would go to copy mode; cat only echoes the line if it arrives.
+      execFileSync('tmux', ['-L', socketName, 'copy-mode', '-t', panes.gemini], {
+        env: buildTmuxEnv(socketName),
+      });
+      await injectPromptIntoPane({ paneId: panes.gemini, text: 'CCC', tmuxSocketName: socketName });
+      await new Promise((r) => setTimeout(r, 150));
+      assert.deepEqual(tmux.capturePane(panes.gemini).split('\n').filter(Boolean), ['CCC', 'CCC']);
+      assert.equal((await probePane(panes.gemini, socketName)).state, 'unknown');
+      assert.equal((await probePane('%999', socketName)).state, 'gone');
+    } finally {
+      tmux.killServerIfIsolated();
+      if (origHome === undefined) delete process.env.HOME;
+      else process.env.HOME = origHome;
+      if (origXdg === undefined) delete process.env.XDG_CONFIG_HOME;
+      else process.env.XDG_CONFIG_HOME = origXdg;
+    }
+  });
+
+  it('requires a single-use sign-in link for the dashboard', async () => {
+    const broker = await startBrokerServer({
+      sessionId: 'core-login-13',
+      workspaceRoot: tmpRoot,
+      tmuxSessionName: 't',
+      enableWebPort: true,
+    });
+    const base = broker.webUrl!;
+    try {
+      for (const route of ['/', '/snapshot', '/events', '/health', '/web/login-url']) {
+        const res = await fetch(base + route);
+        await res.body?.cancel();
+        assert.equal(res.status, 401, route);
+      }
+      const post = await fetch(`${base}/messages/user`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}',
+      });
+      assert.equal(post.status, 401);
+      assert.equal((await fetch(`${base}/login?ticket=wrong`)).status, 401);
+
+      const login = await brokerRequest<{ url: string; launcherPath: string }>(
+        broker.socketPath,
+        'GET',
+        '/web/login-url',
+      );
+      assert.equal(fs.statSync(login.launcherPath).mode & 0o777, 0o600);
+      assert.ok(fs.readFileSync(login.launcherPath, 'utf8').includes(login.url));
+      const first = await fetch(login.url);
+      const setCookie = first.headers.get('set-cookie')!;
+      assert.match(setCookie, /HttpOnly; SameSite=Strict/);
+      assert.equal((await fetch(login.url)).status, 401, 'link works once');
+
+      const headers = { Cookie: setCookie.split(';')[0]! };
+      const snap = await fetch(`${base}/snapshot`, { headers });
+      assert.equal(snap.status, 200);
+      const text = await snap.text();
+      assert.ok(!text.includes('ticket='), 'snapshot must not leak links');
+      assert.equal((await fetch(`${base}/web/login-url`, { headers })).status, 404);
+    } finally {
+      await broker.close();
+    }
+  });
+
+  it('queues prompts for busy agents and never types into an open dialog', async () => {
+    const pasted: string[] = [];
+    const screens: Record<string, PaneProbe> = {
+      claude: { state: 'ready', screen: 'a' },
+      gemini: { state: 'ready', screen: 'b' },
+    };
+    const broker = await startBrokerServer({
+      sessionId: 'core-queue-14',
+      workspaceRoot: tmpRoot,
+      tmuxSessionName: 't',
+      probeIntervalMs: 60_000,
+      onProbeAgent: async (agent) => screens[agent]!,
+      onUserDispatch: async ({ target, text }) => {
+        pasted.push(`${target}:${text}`);
+        return { delivered: true };
+      },
+      onWakeAgent: async ({ target }) => {
+        pasted.push(`${target}:wake`);
+        return { delivered: true };
+      },
+    });
+    const post = <T>(route: string, body: unknown): Promise<T> =>
+      brokerRequest<T>(broker.socketPath, 'POST', route, body);
+    const queued = () => broker.getSnapshot().queuedPrompts!;
+    try {
+      await post('/agents/status', { agent: 'claude', status: 'busy' });
+      await post('/agents/status', { agent: 'gemini', status: 'idle' });
+      const both = await broker.dispatchPrompt('both', 'one');
+      assert.deepEqual([both.delivered, both.queued], [true, ['claude']]);
+      assert.deepEqual(pasted, ['gemini:one']);
+
+      const review = await executePlaybook(
+        {
+          socketPath: broker.socketPath,
+          dispatchToAgent: async () => ({ delivered: true, queued: ['claude'] }),
+        },
+        'review',
+        '@claude',
+      );
+      assert.match(review.summary, /Queued for @claude until free/);
+
+      // Queued user prompts are delivered in order, one per turn, before peer messages.
+      await broker.dispatchPrompt('claude', 'two');
+      await post('/messages/peer', { from: 'gemini', to: 'claude', kind: 'status', summary: 'hi', body: '' });
+      const stop = await post<PollStopResult>('/relay/poll-stop', { agent: 'claude' });
+      assert.equal(stop.shouldContinue, false);
+      await until(() => pasted.includes('claude:one'), 'first queued prompt');
+      assert.deepEqual(queued().map((p) => p.text), ['two']);
+      await post('/agents/status', { agent: 'claude', status: 'busy' });
+
+      // Dialog: held, even when asked to send now, and peers do not wake it.
+      screens.claude = { state: 'dialog', detail: 'Run rm?' };
+      const { id } = queued()[0]!;
+      const forced = await post<{ delivered: boolean; blocked?: string }>('/queue/send', { id });
+      assert.deepEqual([forced.delivered, forced.blocked], [false, 'dialog']);
+      const { status, statusReason } = broker.getSnapshot().agents.claude;
+      assert.deepEqual([status, statusReason], ['waiting', 'Run rm?']);
+      const held = await broker.dispatchPrompt('claude', 'three');
+      assert.deepEqual([held.delivered, held.blocked], [true, 'dialog']);
+      await post('/agents/status', { agent: 'claude', status: 'idle' });
+      await new Promise((r) => setTimeout(r, 500));
+      assert.ok(!pasted.includes('claude:two') && !pasted.includes('claude:wake'));
+
+      screens.claude = { state: 'busy' };
+      assert.equal((await post<{ delivered: boolean }>('/queue/send', { id })).delivered, true);
+      assert.equal(pasted.at(-1), 'claude:two');
+      const cancel = await post<{ cancelled: boolean }>('/queue/cancel', { id: queued()[0]!.id });
+      assert.deepEqual([cancel.cancelled, queued().length], [true, 0]);
+      await assert.rejects(post('/queue/send', { id }), /no longer queued/);
+
+      screens.claude = { state: 'gone' };
+      assert.equal((await broker.dispatchPrompt('claude', 'four')).delivered, false);
+    } finally {
+      await broker.close();
+    }
+  });
+
+  it('corrects stuck statuses from the screen and wakes the agent for waiting messages', async () => {
+    let wakes = 0;
+    let screen: PaneProbe = { state: 'busy' };
+    const broker = await startBrokerServer({
+      sessionId: 'core-watchdog-15',
+      workspaceRoot: tmpRoot,
+      tmuxSessionName: 't',
+      probeIntervalMs: 20,
+      onProbeAgent: async (agent) => (agent === 'claude' ? screen : { state: 'unknown' }),
+      onWakeAgent: async () => {
+        wakes++;
+        return { delivered: true };
+      },
+    });
+    const status = () => broker.getSnapshot().agents.claude.status;
+    const set = (value: string) =>
+      brokerRequest(broker.socketPath, 'POST', '/agents/status', { agent: 'claude', status: value });
+    try {
+      await set('busy');
+      await brokerRequest(broker.socketPath, 'POST', '/messages/peer', {
+        from: 'gemini', to: 'claude', kind: 'question', summary: 'q', body: 'b',
+      });
+      await new Promise((r) => setTimeout(r, 150));
+      assert.deepEqual([status(), wakes], ['busy', 0]);
+      screen = { state: 'ready', screen: 'prompt' };
+      await until(() => status() === 'idle' && wakes === 1, 'idle after an interrupt');
+      screen = { state: 'dialog', detail: 'Trust this folder?' };
+      await until(() => status() === 'waiting', 'waiting on a dialog');
+      screen = { state: 'busy' };
+      await until(() => status() === 'busy', 'busy after the answer');
+      await set('limited');
+      screen = { state: 'ready', screen: 'prompt' };
+      await new Promise((r) => setTimeout(r, 150));
+      assert.equal(status(), 'limited');
+      screen = { state: 'gone' };
+      await until(() => status() === 'offline', 'offline when the pane closes');
+    } finally {
+      await broker.close();
+    }
+  });
+
+  it('recognises real agent screens', () => {
+    const rule = '─'.repeat(40);
+    const cases: Array<[PaneProbe['state'], string[]]> = [
+      ['busy', ['✻ Philosophizing… (3m 15s · ↓ 19.7k tokens)', rule, '❯ ', rule, '  ⏵⏵ auto mode on · esc to interrupt']],
+      ['busy', ['⡿  Calling MCP tool...', rule, '>', rule, 'esc to cancel          auto · Gemini']],
+      ['ready', ['● Done.', '✻ Baked for 3m 15s', rule, '❯ ', rule, '  ⏵⏵ auto mode on (shift+tab to cycle)']],
+      ['ready', ['❯ 1. fix this', '  2. and that', '● Done.', rule, '❯ ', rule, '  ? for shortcuts']],
+      ['dialog', ['Do you want to proceed?', '❯ 1. Yes', '  2. No', 'Esc to cancel · Tab to amend']],
+      ['dialog', [' ❯ ✔ Auto (match terminal)', '   Dark mode', ' ↑/↓ to navigate · enter to continue']],
+      ['dialog', ['Select login method:', '> 1. Continue with Google', '  2. Use enterprise SSO', '  ↑/↓ Navigate · enter Select']],
+      ['unknown', ['loading']],
+    ];
+    for (const [state, lines] of cases) {
+      assert.equal(classifyPaneScreen(lines.join('\n')).state, state, lines.join('\n'));
+    }
+    assert.equal(classifyPaneScreen(cases[4]![1].join('\n')).detail, 'Do you want to proceed?');
+  });
+
+  it('maps Claude hooks to statuses and ignores late ones', async () => {
+    const sessionId = 'core-hooks-17';
+    const broker = await startBrokerServer({ sessionId, workspaceRoot: tmpRoot, tmuxSessionName: 't' });
+    const fire = async (event: string, payload: Record<string, unknown> = {}): Promise<string> => {
+      let out = '';
+      await runHookCli(['--platform', 'claude', '--event', event], {
+        stdinText: JSON.stringify(payload),
+        writeStdout: (t) => (out += t),
+        env: { DEV_SQUAD_SESSION_ID: sessionId, DEV_SQUAD_SOCKET: broker.socketPath },
+      });
+      assert.equal(out, '{}\n', event);
+      return broker.getSnapshot().agents.claude.status;
+    };
+    try {
+      assert.equal(await fire('UserPromptSubmit'), 'busy');
+      assert.equal(await fire('PermissionRequest', { tool_name: 'Bash' }), 'waiting');
+      assert.match(broker.getSnapshot().agents.claude.statusReason!, /Bash/);
+      assert.equal(await fire('PostToolUse'), 'busy');
+      assert.equal(await fire('Interrupt'), 'idle');
+      assert.equal(await fire('PostToolUse'), 'idle');
+      assert.equal(await fire('StopFailure', { error: 'rate_limit' }), 'limited');
+      assert.equal(await fire('Notification', { notification_type: 'idle_prompt' }), 'limited');
+      assert.equal(await fire('UserPromptSubmit'), 'busy');
+      assert.equal(broker.getSnapshot().agents.claude.statusReason, undefined);
+      assert.equal(await fire('SessionEnd', { reason: 'clear' }), 'busy');
+      assert.equal(await fire('SessionEnd', { reason: 'other' }), 'offline');
+    } finally {
+      await broker.close();
+    }
+    assert.ok(buildClaudeHookSettings('x', '2.1.353 (Claude Code)').hooks.Interrupt);
+    assert.equal(buildClaudeHookSettings('x', '2.1.300').hooks.Interrupt, undefined);
+    assert.equal(buildClaudeHookSettings('x').hooks.Interrupt, undefined);
+  });
+
+  it('describes commands once and tokenizes input without losing text', () => {
+    const names = COMMANDS.flatMap((c) => [c.name, ...c.aliases]);
+    assert.equal(new Set(names).size, names.length);
+    assert.equal(findCommand('/shield')?.name, 'conserve');
+    assert.deepEqual(completeCommand('/re', 'web').map((c) => c.name), ['review', 'resume']);
+    const kinds = (raw: string): string => {
+      const tokens = tokenizeInput(raw);
+      assert.equal(tokens.map((t) => t.text).join(''), raw);
+      return tokens.filter((t) => t.text.trim()).map((t) => `${t.kind}=${t.text.trim()}`).join(' ');
+    };
+    assert.equal(kinds('/review @claude main src/a.ts'), 'command=/review target=@claude arg=main path=src/a.ts');
+    assert.equal(kinds('  @gemini fix  README.md, and/or this'), 'target=@gemini text=fix path=README.md, text=and/or this');
+    assert.equal(kinds('see src/broker 2/4'), 'text=see path=src/broker text=2/4');
+    assert.equal(kinds('/spl'), 'command=/spl');
+    assert.equal(kinds('/spl x'), 'unknown-command=/spl text=x');
+    assert.equal(kinds(''), '');
   });
 });

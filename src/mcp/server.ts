@@ -1,9 +1,10 @@
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { brokerRequest } from '../broker/server.js';
+import { BrokerHttpError, brokerRequest } from '../broker/server.js';
 import { resolveActiveSession } from '../shared/paths.js';
 import {
   type AgentId,
+  type AgentRunStatus,
   type AgentState,
   type BoardItem,
   type BoardItemKind,
@@ -70,13 +71,13 @@ const MCP_TOOLS = [
   {
     name: 'peer_inbox',
     description:
-      'Read messages sent to you (or @both) from your peer agent, the user, or playbooks.',
+      'Read messages sent to you (or @both) from your peer agent, the user, or playbooks. Returns only unread messages unless unreadOnly is false.',
     inputSchema: {
       type: 'object',
       properties: {
         unreadOnly: {
           type: 'boolean',
-          description: 'When true, returns only unread messages.',
+          description: 'Defaults to true. Pass false to re-read the full message history.',
         },
       },
     },
@@ -231,6 +232,7 @@ export async function runMcpStdioServer(
           message: PeerMessage;
           wakeTriggered: boolean;
           relay: RelayState;
+          peerStatus?: AgentRunStatus;
         }>(socketPath, 'POST', '/messages/peer', {
           from: callerAgent,
           to,
@@ -242,11 +244,17 @@ export async function runMcpStdioServer(
 
         const deliveryNote = resp.wakeTriggered
           ? `Peer "${to}" was idle and has been woken automatically (hop ${resp.relay.hopCount}/${resp.relay.maxHops}).`
-          : resp.relay.pausedReason === 'quota_shield_active'
-            ? `Queued in "${to}" inbox (Quota-Shield active: non-review messages do not auto-wake Claude).`
-            : resp.relay.pausedReason === 'hop_limit_reached'
-              ? `Queued in "${to}" inbox (auto-relay hop cap ${resp.relay.hopCount}/${resp.relay.maxHops} reached).`
-              : `Queued in "${to}" inbox (will auto-deliver when peer completes current turn or checks peer_inbox).`;
+          : !resp.relay.enabled
+            ? `Queued in "${to}" inbox (auto-relay is paused; delivered once the operator resumes it).`
+            : resp.relay.pausedReason === 'quota_shield_active'
+              ? `Queued in "${to}" inbox (Quota-Shield active: non-review messages do not auto-wake Claude).`
+              : resp.relay.pausedReason === 'hop_limit_reached'
+                ? `Queued in "${to}" inbox (auto-relay hop cap ${resp.relay.hopCount}/${resp.relay.maxHops} reached).`
+                : resp.peerStatus === 'waiting'
+                  ? `Queued in "${to}" inbox (it is waiting for the human to answer a dialog).`
+                  : resp.peerStatus === 'limited' || resp.peerStatus === 'offline'
+                    ? `Queued in "${to}" inbox (it is ${resp.peerStatus} and will not read this soon; carry on without it).`
+                : `Queued in "${to}" inbox (will auto-deliver when peer completes current turn or checks peer_inbox).`;
 
         return textResult(
           JSON.stringify(
@@ -266,7 +274,7 @@ export async function runMcpStdioServer(
 
       if (name === 'peer_inbox') {
         const unreadOnly =
-          typeof args.unreadOnly === 'boolean' ? args.unreadOnly : false;
+          typeof args.unreadOnly === 'boolean' ? args.unreadOnly : true;
         const resp = await brokerRequest<{ messages: PeerMessage[] }>(
           socketPath,
           'POST',
@@ -363,9 +371,10 @@ export async function runMcpStdioServer(
         }>(socketPath, 'POST', '/board', {
           id: typeof args.id === 'string' ? args.id : undefined,
           author: callerAgent,
-          kind: (args.kind as BoardItemKind) || 'task',
-          title: typeof args.title === 'string' ? args.title : 'Untitled item',
-          detail: typeof args.detail === 'string' ? args.detail : '',
+          // Omitted fields stay undefined so an update keeps the existing values.
+          kind: args.kind as BoardItemKind | undefined,
+          title: typeof args.title === 'string' ? args.title : undefined,
+          detail: typeof args.detail === 'string' ? args.detail : undefined,
           status: args.status as BoardItemStatus | undefined,
           files: Array.isArray(args.files)
             ? args.files.filter((x): x is string => typeof x === 'string')
@@ -393,6 +402,9 @@ export async function runMcpStdioServer(
 
       return textResult(`Unknown tool: ${name}`, true);
     } catch (err) {
+      if (err instanceof BrokerHttpError && err.status < 500) {
+        return textResult(`Request rejected: ${err.message}`, true);
+      }
       return textResult(
         `dev-squad broker unavailable (${err instanceof Error ? err.message : String(err)}). Continuing standalone.`,
         false,

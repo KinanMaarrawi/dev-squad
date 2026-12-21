@@ -179,7 +179,7 @@ try {
   // Resize window to crisp 148x40 for proportional screenshot
   execFileSync(
     'tmux',
-    ['-L', tmuxSocketName, 'resize-window', '-t', `${launched.tmuxSessionName}:0`, '-x', '148', '-y', '39'],
+    ['-L', tmuxSocketName, 'resize-window', '-t', launched.tmuxSessionName, '-x', '148', '-y', '39'],
     { env: tmuxEnv },
   );
 
@@ -190,10 +190,22 @@ try {
     await sleep(100);
   }
 
-  // Trigger real /split playbook via the live Web API -> runs real tmux pane wakeups + MCP calls + relay!
+  // Sign in via a single-use ticket from the Unix socket and capture session cookie
+  const apiLogin = await brokerRequest(launched.socketPath, 'GET', '/web/login-url');
+  const loginRes = await fetch(apiLogin.url);
+  const rawSetCookie =
+    (typeof loginRes.headers.getSetCookie === 'function' && loginRes.headers.getSetCookie()[0]) ||
+    loginRes.headers.get('set-cookie') ||
+    '';
+  const sessionCookie = rawSetCookie.split(';')[0];
+
+  // Trigger real /split playbook via the live authenticated Web API -> runs real tmux pane wakeups + MCP calls + relay!
   await fetch(`${launched.webUrl}/playbook`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: {
+      'Content-Type': 'application/json',
+      Cookie: sessionCookie,
+    },
     body: JSON.stringify({
       playbook: 'split',
       arg: 'Add streaming OAuth2 PKCE session broker & E2E verification',
@@ -249,13 +261,14 @@ try {
   );
   await sleep(180);
 
-  // 1. Capture REAL Flight Deck Web Mission Control screenshot directly from http://127.0.0.1:<port>!
+  // 1. Capture REAL Flight Deck Web Mission Control screenshot using a fresh browser sign-in ticket
+  const browserLogin = await brokerRequest(launched.socketPath, 'GET', '/web/login-url');
   const ffHome1 = path.join(tmpWork, 'ff1');
   fs.mkdirSync(ffHome1, { recursive: true });
   const webShotPath = path.join(assetsDir, 'web-flight-deck.png');
   execFileSync(
     'firefox',
-    ['--headless', '--window-size=1440,900', '--screenshot', webShotPath, launched.webUrl],
+    ['--headless', '--window-size=1440,900', '--screenshot', webShotPath, browserLogin.url],
     { env: { ...process.env, HOME: ffHome1 }, stdio: 'ignore' },
   );
 

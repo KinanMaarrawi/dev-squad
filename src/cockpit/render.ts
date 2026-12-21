@@ -1,6 +1,11 @@
 import path from 'node:path';
+import {
+  completeCommand,
+  findCommand,
+  tokenizeInput,
+  type InputToken,
+} from '../shared/commands.js';
 import type {
-  AgentId,
   DispatchTarget,
   PeerMessage,
   SessionSnapshot,
@@ -10,41 +15,116 @@ const ANSI = {
   reset: '\x1b[0m',
   bold: '\x1b[1m',
   dim: '\x1b[2m',
+  underline: '\x1b[4m',
   amber: '\x1b[38;5;215m',
   cyan: '\x1b[38;5;80m',
+  mint: '\x1b[38;5;86m',
+  sky: '\x1b[38;5;117m',
+  gold: '\x1b[38;5;222m',
+  violet: '\x1b[38;5;183m',
   green: '\x1b[38;5;78m',
   yellow: '\x1b[38;5;221m',
   red: '\x1b[38;5;203m',
   white: '\x1b[38;5;255m',
-  gray: '\x1b[38;5;245m',
-  muted: '\x1b[38;5;240m',
+  silver: '\x1b[38;5;250m',
+  gray: '\x1b[38;5;247m',
+  muted: '\x1b[38;5;243m',
   bgBar: '\x1b[48;5;234m',
   bgPrompt: '\x1b[48;5;233m',
+  bgToken: '\x1b[48;5;236m',
 };
 
 // eslint-disable-next-line no-control-regex
 const ANSI_REGEX = /\x1b\[[0-9;]*m/g;
+// eslint-disable-next-line no-control-regex
+const UNSAFE_ESCAPE_REGEX =
+  /\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])/g;
+
+export function sanitizeInlineText(input: string): string {
+  return input
+    .replace(UNSAFE_ESCAPE_REGEX, '')
+    .replace(/[\r\n\t]+/g, ' ')
+    // eslint-disable-next-line no-control-regex
+    .replace(/[\x00-\x1f\x7f-\x9f]/g, '');
+}
+
+export function sanitizeMultilineText(input: string): string {
+  return input
+    .replace(UNSAFE_ESCAPE_REGEX, '')
+    .replace(/\r\n?/g, '\n')
+    .replace(/\t/g, '  ')
+    // eslint-disable-next-line no-control-regex
+    .replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/g, '');
+}
+
+export function codePointWidth(cp: number): number {
+  if (
+    cp < 0x20 ||
+    (cp >= 0x7f && cp < 0xa0) ||
+    (cp >= 0x0300 && cp <= 0x036f) ||
+    (cp >= 0x1ab0 && cp <= 0x1aff) ||
+    (cp >= 0x1dc0 && cp <= 0x1dff) ||
+    (cp >= 0x200b && cp <= 0x200f) ||
+    (cp >= 0x20d0 && cp <= 0x20ff) ||
+    cp === 0x2060 ||
+    (cp >= 0xfe00 && cp <= 0xfe0f) ||
+    (cp >= 0xfe20 && cp <= 0xfe2f) ||
+    cp === 0xfeff ||
+    (cp >= 0xe0100 && cp <= 0xe01ef)
+  ) {
+    return 0;
+  }
+  if (
+    cp >= 0x1100 &&
+    (cp <= 0x115f ||
+      cp === 0x2329 ||
+      cp === 0x232a ||
+      (cp >= 0x2e80 && cp <= 0x3247 && cp !== 0x303f) ||
+      (cp >= 0x3250 && cp <= 0x4dbf) ||
+      (cp >= 0x4e00 && cp <= 0xa4c6) ||
+      (cp >= 0xa960 && cp <= 0xa97c) ||
+      (cp >= 0xac00 && cp <= 0xd7a3) ||
+      (cp >= 0xf900 && cp <= 0xfaff) ||
+      (cp >= 0xfe10 && cp <= 0xfe19) ||
+      (cp >= 0xfe30 && cp <= 0xfe6b) ||
+      (cp >= 0xff01 && cp <= 0xff60) ||
+      (cp >= 0xffe0 && cp <= 0xffe6) ||
+      (cp >= 0x1f000 && cp <= 0x1fbff) ||
+      (cp >= 0x20000 && cp <= 0x3fffd))
+  ) {
+    return 2;
+  }
+  return 1;
+}
 
 export function stripAnsi(input: string): string {
   return input.replace(ANSI_REGEX, '');
 }
 
 export function visibleLength(input: string): number {
-  return stripAnsi(input).length;
+  const plain = stripAnsi(input);
+  let cols = 0;
+  for (const ch of plain) {
+    cols += codePointWidth(ch.codePointAt(0)!);
+  }
+  return cols;
 }
 
 export function truncateVisible(input: string, maxCols: number): string {
   if (maxCols <= 0) return '';
   if (visibleLength(input) <= maxCols) return input;
-  if (maxCols <= 1) return stripAnsi(input).slice(0, maxCols);
+  if (maxCols <= 1) {
+    const first = Array.from(stripAnsi(input))[0];
+    return first && codePointWidth(first.codePointAt(0)!) <= maxCols ? first : '…';
+  }
 
   let visible = 0;
   let out = '';
   let i = 0;
   const limit = maxCols - 1;
 
-  while (i < input.length && visible < limit) {
-    if (input[i] === '\x1b') {
+  while (i < input.length) {
+    if (input[i] === '\x1b' && input[i + 1] === '[') {
       const end = input.indexOf('m', i);
       if (end !== -1) {
         out += input.slice(i, end + 1);
@@ -52,9 +132,15 @@ export function truncateVisible(input: string, maxCols: number): string {
         continue;
       }
     }
-    out += input[i];
-    visible++;
-    i++;
+    const cp = input.codePointAt(i)!;
+    const step = cp > 0xffff ? 2 : 1;
+    const w = codePointWidth(cp);
+    if (visible + w > limit) {
+      break;
+    }
+    out += input.slice(i, i + step);
+    visible += w;
+    i += step;
   }
   return `${out}…${ANSI.reset}`;
 }
@@ -65,6 +151,184 @@ export function padVisible(input: string, width: number): string {
   return diff > 0 ? `${truncated}${' '.repeat(diff)}` : truncated;
 }
 
+function tokenStyle(
+  tok: InputToken,
+  opts: { inComposer?: boolean; baseTextColor?: string } = {},
+): string {
+  const pill = opts.inComposer ? ANSI.bgToken : '';
+  const baseText = opts.baseTextColor ?? ANSI.white;
+  switch (tok.kind) {
+    case 'command':
+      return `${pill}${ANSI.bold}${ANSI.mint}`;
+    case 'unknown-command':
+      return `${pill}${ANSI.bold}${ANSI.underline}${ANSI.red}`;
+    case 'target': {
+      const lower = tok.text.toLowerCase();
+      if (lower === '@claude' || lower === '@alpha') {
+        return `${pill}${ANSI.bold}${ANSI.amber}`;
+      }
+      if (lower === '@gemini' || lower === '@agy' || lower === '@omega') {
+        return `${pill}${ANSI.bold}${ANSI.cyan}`;
+      }
+      return `${pill}${ANSI.bold}${ANSI.violet}`;
+    }
+    case 'arg':
+      return ANSI.sky;
+    case 'path':
+      return ANSI.gold;
+    case 'text':
+    default:
+      return baseText;
+  }
+}
+
+export function formatTokensAnsi(
+  raw: string,
+  baseTextColor: string = ANSI.white,
+): string {
+  if (!raw) return '';
+  const tokens = tokenizeInput(raw);
+  let out = '';
+  for (const tok of tokens) {
+    out += `${tokenStyle(tok, { baseTextColor })}${tok.text}${ANSI.reset}`;
+  }
+  return out;
+}
+
+/**
+ * Word-wraps plain sanitized text to `firstWidth` on line 0 and `nextWidth` on subsequent lines,
+ * preserving every code point and returning parallel ANSI-highlighted lines via `tokenizeInput`.
+ */
+export function wrapHighlightedText(
+  plainText: string,
+  firstWidth: number,
+  nextWidth: number,
+  opts: { inComposer?: boolean; baseTextColor?: string; rowBg?: string } = {},
+): {
+  lines: Array<{ ansi: string; startCp: number; endCp: number; cols: number }>;
+  totalCodePoints: number;
+} {
+  const w0 = Math.max(4, firstWidth);
+  const wNext = Math.max(4, nextWidth);
+  const tokens = tokenizeInput(plainText);
+
+  const cps: string[] = [];
+  const styles: string[] = [];
+  const widths: number[] = [];
+
+  for (const tok of tokens) {
+    const style = tokenStyle(tok, {
+      inComposer: opts.inComposer,
+      baseTextColor: opts.baseTextColor,
+    });
+    for (const ch of tok.text) {
+      cps.push(ch);
+      styles.push(style);
+      widths.push(codePointWidth(ch.codePointAt(0)!));
+    }
+  }
+
+  if (cps.length === 0) {
+    return {
+      lines: [{ ansi: '', startCp: 0, endCp: 0, cols: 0 }],
+      totalCodePoints: 0,
+    };
+  }
+
+  // Group contiguous non-space words and individual spaces for clean word-boundary wrapping
+  const spans: Array<{ start: number; end: number; cols: number; isSpace: boolean }> = [];
+  let k = 0;
+  while (k < cps.length) {
+    const isSpace = cps[k] === ' ';
+    let end = k + 1;
+    let spanCols = widths[k]!;
+    if (!isSpace) {
+      while (end < cps.length && cps[end] !== ' ') {
+        spanCols += widths[end]!;
+        end++;
+      }
+    }
+    spans.push({ start: k, end, cols: spanCols, isSpace });
+    k = end;
+  }
+
+  const rawRanges: Array<{ start: number; end: number; cols: number }> = [];
+  let lineStart = 0;
+  let lineEnd = 0;
+  let lineCols = 0;
+  let currentLimit = w0;
+
+  const flushLine = (nextStart: number): void => {
+    rawRanges.push({ start: lineStart, end: lineEnd, cols: lineCols });
+    lineStart = nextStart;
+    lineEnd = nextStart;
+    lineCols = 0;
+    currentLimit = wNext;
+  };
+
+  for (const span of spans) {
+    if (lineCols + span.cols <= currentLimit) {
+      lineEnd = span.end;
+      lineCols += span.cols;
+      continue;
+    }
+
+    // Word doesn't fit on current non-empty line, and fits cleanly on a fresh line -> wrap before word
+    if (lineCols > 0 && !span.isSpace && span.cols <= wNext) {
+      flushLine(span.start);
+      lineEnd = span.end;
+      lineCols = span.cols;
+      continue;
+    }
+
+    // Oversized single token or trailing space at limit -> split code-point by code-point
+    for (let idx = span.start; idx < span.end; idx++) {
+      const cw = widths[idx]!;
+      if (lineCols > 0 && lineCols + cw > currentLimit) {
+        flushLine(idx);
+      }
+      lineEnd = idx + 1;
+      lineCols += cw;
+    }
+  }
+
+  if (lineEnd > lineStart || rawRanges.length === 0) {
+    rawRanges.push({ start: lineStart, end: lineEnd, cols: lineCols });
+  }
+
+  const rowBg = opts.rowBg ?? '';
+  const lines = rawRanges.map((r) => {
+    let ansi = '';
+    let idx = r.start;
+    while (idx < r.end) {
+      const st = styles[idx]!;
+      let runEnd = idx + 1;
+      let runText = cps[idx]!;
+      while (runEnd < r.end && styles[runEnd] === st) {
+        runText += cps[runEnd]!;
+        runEnd++;
+      }
+      ansi += `${rowBg}${st}${runText}${ANSI.reset}${rowBg}`;
+      idx = runEnd;
+    }
+    return {
+      ansi,
+      startCp: r.start,
+      endCp: r.end,
+      cols: r.cols,
+    };
+  });
+
+  return { lines, totalCodePoints: cps.length };
+}
+
+export interface CockpitReaderState {
+  title: string;
+  subtitle: string;
+  body: string;
+  scrollTop: number;
+}
+
 export interface CockpitRenderState {
   snapshot: SessionSnapshot;
   target: DispatchTarget;
@@ -72,6 +336,7 @@ export interface CockpitRenderState {
   cursorIndex: number;
   scrollOffset: number;
   statusFlash?: string;
+  reader?: CockpitReaderState;
   cols: number;
   rows: number;
 }
@@ -86,6 +351,10 @@ function renderStatusBadge(status: string): string {
   switch (status) {
     case 'busy':
       return `${ANSI.yellow}◉ BUSY${ANSI.reset}`;
+    case 'waiting':
+      return `${ANSI.violet}${ANSI.bold}◆ WAITING${ANSI.reset}`;
+    case 'limited':
+      return `${ANSI.red}${ANSI.bold}⊘ LIMITED${ANSI.reset}`;
     case 'idle':
       return `${ANSI.green}● IDLE${ANSI.reset}`;
     case 'starting':
@@ -108,7 +377,158 @@ function renderHopGauge(hopCount: number, maxHops: number): string {
   return `${dots}${ANSI.reset} ${hopCount}/${maxHops}`;
 }
 
-function formatMessageLines(msg: PeerMessage, maxWidth: number): string[] {
+function slotLabel(actor: string, snapshot: SessionSnapshot): string {
+  if (actor === 'claude' || actor === 'gemini') {
+    return sanitizeInlineText(
+      snapshot.agents[actor].profile?.displayName ?? actor,
+    ).toUpperCase();
+  }
+  return sanitizeInlineText(actor).toUpperCase();
+}
+
+function formatInlineProseWithCommands(
+  rawLine: string,
+  baseColor: string,
+): string {
+  const trimmed = rawLine.trimStart();
+  if (trimmed.startsWith('/') || trimmed.startsWith('@')) {
+    const leadSpaces = rawLine.slice(0, rawLine.length - trimmed.length);
+    return `${leadSpaces}${formatTokensAnsi(trimmed, baseColor)}`;
+  }
+
+  // Highlight inline `/commands`, `@targets`, `backtick code`, and file paths inside prose
+  const parts = rawLine.split(/(`[^`]+`)/g);
+  return parts
+    .map((segment) => {
+      if (segment.startsWith('`') && segment.endsWith('`') && segment.length >= 2) {
+        const inner = segment.slice(1, -1);
+        if (inner.startsWith('/') && findCommand(inner.split(/\s+/)[0]!)) {
+          return `${ANSI.bold}${ANSI.mint}${inner}${ANSI.reset}`;
+        }
+        return `${ANSI.sky}${inner}${ANSI.reset}`;
+      }
+      return (segment.match(/\s+|\S+/g) ?? [])
+        .map((word) => {
+          if (/^\s+$/.test(word)) return word;
+          const clean = word.replace(/^[("'[]+|[.,;:!?)"'\]]+$/g, '');
+          if (!clean) return `${baseColor}${word}${ANSI.reset}`;
+          const lead = word.slice(0, word.indexOf(clean));
+          const trail = word.slice(lead.length + clean.length);
+          if (clean.startsWith('/') && clean.length > 1 && findCommand(clean)) {
+            return `${baseColor}${lead}${ANSI.bold}${ANSI.mint}${clean}${ANSI.reset}${baseColor}${trail}${ANSI.reset}`;
+          }
+          if (/^@(both|all|claude|alpha|gemini|agy|omega)$/i.test(clean)) {
+            const styled = formatTokensAnsi(clean, baseColor);
+            return `${baseColor}${lead}${styled}${baseColor}${trail}${ANSI.reset}`;
+          }
+          const subToks = tokenizeInput(clean);
+          if (subToks.length === 1 && subToks[0]?.kind === 'path') {
+            return `${baseColor}${lead}${ANSI.gold}${clean}${ANSI.reset}${baseColor}${trail}${ANSI.reset}`;
+          }
+          return `${baseColor}${word}${ANSI.reset}`;
+        })
+        .join('');
+    })
+    .join('');
+}
+
+function wrapProseParagraph(
+  rawParagraph: string,
+  firstWidth: number,
+  nextWidth: number,
+  baseColor: string,
+): string[] {
+  const safe = sanitizeInlineText(rawParagraph);
+  if (!safe) return [''];
+  if (safe.trimStart().startsWith('/') || safe.trimStart().startsWith('@')) {
+    return wrapHighlightedText(safe, firstWidth, nextWidth, {
+      baseTextColor: baseColor,
+    }).lines.map((l) => l.ansi);
+  }
+
+  const words = safe.match(/\s+|\S+/g) ?? [];
+  const plainLines: string[] = [];
+  let current = '';
+  let currentCols = 0;
+  let limit = Math.max(8, firstWidth);
+
+  for (const part of words) {
+    if (/^\s+$/.test(part)) {
+      if (currentCols > 0 && currentCols + 1 <= limit) {
+        current += ' ';
+        currentCols += 1;
+      }
+      continue;
+    }
+    const wordCols = visibleLength(part);
+    if (currentCols === 0) {
+      if (wordCols <= limit) {
+        current = part;
+        currentCols = wordCols;
+      } else {
+        // Hard-wrap single very long token
+        let chunk = '';
+        let chunkCols = 0;
+        for (const ch of part) {
+          const cw = codePointWidth(ch.codePointAt(0)!);
+          if (chunkCols > 0 && chunkCols + cw > limit) {
+            plainLines.push(chunk);
+            chunk = ch;
+            chunkCols = cw;
+            limit = Math.max(8, nextWidth);
+          } else {
+            chunk += ch;
+            chunkCols += cw;
+          }
+        }
+        current = chunk;
+        currentCols = chunkCols;
+      }
+      continue;
+    }
+
+    if (currentCols + wordCols <= limit) {
+      current += part;
+      currentCols += wordCols;
+    } else {
+      plainLines.push(current.trimEnd());
+      limit = Math.max(8, nextWidth);
+      if (wordCols <= limit) {
+        current = part;
+        currentCols = wordCols;
+      } else {
+        let chunk = '';
+        let chunkCols = 0;
+        for (const ch of part) {
+          const cw = codePointWidth(ch.codePointAt(0)!);
+          if (chunkCols > 0 && chunkCols + cw > limit) {
+            plainLines.push(chunk);
+            chunk = ch;
+            chunkCols = cw;
+          } else {
+            chunk += ch;
+            chunkCols += cw;
+          }
+        }
+        current = chunk;
+        currentCols = chunkCols;
+      }
+    }
+  }
+
+  if (current.length > 0 || plainLines.length === 0) {
+    plainLines.push(current.trimEnd());
+  }
+
+  return plainLines.map((line) => formatInlineProseWithCommands(line, baseColor));
+}
+
+function formatMessageLines(
+  msg: PeerMessage,
+  msgNumber: number,
+  maxWidth: number,
+  snapshot: SessionSnapshot,
+): string[] {
   const time = new Date(msg.ts).toTimeString().slice(0, 8);
   const fromColor =
     msg.from === 'claude'
@@ -122,24 +542,75 @@ function formatMessageLines(msg: PeerMessage, maxWidth: number): string[] {
   const route =
     msg.from === 'system'
       ? `${fromColor}★ SYSTEM${ANSI.reset}`
-      : `${fromColor}${ANSI.bold}${msg.from.toUpperCase()}${ANSI.reset}${ANSI.muted}→${ANSI.gray}${msg.to.toUpperCase()}${ANSI.reset}`;
+      : `${fromColor}${ANSI.bold}${slotLabel(msg.from, snapshot)}${ANSI.reset}${ANSI.gray}→${slotLabel(msg.to, snapshot)}${ANSI.reset}`;
 
   const kindTag =
     msg.kind === 'user_prompt' || msg.kind === 'system_notice'
       ? ''
-      : ` ${ANSI.dim}[${msg.kind}]${ANSI.reset}`;
+      : ` ${ANSI.dim}[${sanitizeInlineText(msg.kind)}]${ANSI.reset}`;
 
-  const head = `${ANSI.muted}${time}${ANSI.reset} ${route}${kindTag} ${ANSI.white}${msg.summary}${ANSI.reset}`;
-  const out = [truncateVisible(head, maxWidth)];
+  const headPrefix = `${ANSI.muted}${time}${ANSI.reset} ${route}${kindTag} `;
+  const prefixCols = visibleLength(headPrefix);
+  const contIndent = '         ';
+  const firstSummaryCols = Math.max(14, maxWidth - prefixCols);
+  const contSummaryCols = Math.max(14, maxWidth - contIndent.length);
 
-  if (
-    msg.filesChanged &&
-    msg.filesChanged.length > 0 &&
-    maxWidth > 24
-  ) {
+  const safeSummary = sanitizeInlineText(msg.summary);
+  const wrappedSummary = wrapProseParagraph(
+    safeSummary,
+    firstSummaryCols,
+    contSummaryCols,
+    ANSI.white,
+  );
+
+  const out: string[] = [];
+  wrappedSummary.forEach((line, idx) => {
     out.push(
       truncateVisible(
-        `         ${ANSI.muted}↳ files: ${msg.filesChanged.join(', ')}${ANSI.reset}`,
+        idx === 0 ? `${headPrefix}${line}` : `${contIndent}${line}`,
+        maxWidth,
+      ),
+    );
+  });
+
+  // Word-wrapped multi-line body preview (up to 3 lines) with /msg #N reader pointer for long messages
+  const cleanBody = sanitizeMultilineText(msg.body || '').trim();
+  if (
+    cleanBody &&
+    sanitizeInlineText(cleanBody) !== safeSummary &&
+    maxWidth > 28
+  ) {
+    const bodyPrefix = `         ${ANSI.muted}│${ANSI.reset} `;
+    const bodyAvail = Math.max(14, maxWidth - 11);
+    const wrappedBody: string[] = [];
+    for (const para of cleanBody.split('\n')) {
+      const trimmedPara = para.trim();
+      if (!trimmedPara) continue;
+      wrappedBody.push(
+        ...wrapProseParagraph(trimmedPara, bodyAvail, bodyAvail, ANSI.silver),
+      );
+    }
+
+    const previewCap = 3;
+    for (const bLine of wrappedBody.slice(0, previewCap)) {
+      out.push(truncateVisible(`${bodyPrefix}${bLine}`, maxWidth));
+    }
+    if (wrappedBody.length > previewCap) {
+      const extra = wrappedBody.length - previewCap;
+      out.push(
+        truncateVisible(
+          `         ${ANSI.muted}↳ +${extra} more line(s) · type ${ANSI.reset}${ANSI.bold}${ANSI.mint}/msg ${msgNumber}${ANSI.reset}${ANSI.muted} to read full message${ANSI.reset}`,
+          maxWidth,
+        ),
+      );
+    }
+  }
+
+  if (msg.filesChanged && msg.filesChanged.length > 0 && maxWidth > 24) {
+    const safeFiles = msg.filesChanged.map((f) => sanitizeInlineText(f)).join(', ');
+    out.push(
+      truncateVisible(
+        `         ${ANSI.muted}↳ files:${ANSI.reset} ${ANSI.gold}${safeFiles}${ANSI.reset}`,
         maxWidth,
       ),
     );
@@ -152,10 +623,36 @@ function buildRightColumnLines(
   colWidth: number,
   maxRows: number,
 ): string[] {
-  const lines: string[] = [];
-  const radar = snapshot.radar;
+  const divider = padVisible(
+    `${ANSI.muted}${'─'.repeat(Math.max(4, colWidth - 1))}${ANSI.reset}`,
+    colWidth,
+  );
 
-  lines.push(
+  const queued = snapshot.queuedPrompts ?? [];
+  const queueLines: string[] = [];
+  if (queued.length > 0) {
+    queueLines.push(
+      padVisible(
+        `${ANSI.bold}${ANSI.yellow}PROMPT QUEUE (${queued.length})${ANSI.reset} ${ANSI.muted}· /queue${ANSI.reset}`,
+        colWidth,
+      ),
+    );
+    for (let i = 0; i < Math.min(2, queued.length); i++) {
+      const q = queued[i]!;
+      const qTarget = slotLabel(q.agent, snapshot);
+      queueLines.push(
+        padVisible(
+          `${ANSI.yellow}#${i + 1}${ANSI.reset} ${ANSI.muted}→${ANSI.reset}${ANSI.cyan}@${qTarget}${ANSI.reset} ${sanitizeInlineText(q.text)}`,
+          colWidth,
+        ),
+      );
+    }
+  }
+
+  const radar = snapshot.radar;
+  const radarLines: string[] = [];
+
+  radarLines.push(
     padVisible(
       `${ANSI.bold}${ANSI.cyan}GIT COLLISION RADAR${ANSI.reset}`,
       colWidth,
@@ -164,32 +661,40 @@ function buildRightColumnLines(
 
   if (radar && radar.claimConflicts.length > 0) {
     for (const conflict of radar.claimConflicts.slice(0, 2)) {
-      lines.push(
+      radarLines.push(
         padVisible(
-          `${ANSI.red}⚠ OVERLAP:${ANSI.reset} ${conflict}`,
+          `${ANSI.red}⚠ OVERLAP:${ANSI.reset} ${ANSI.gold}${sanitizeInlineText(conflict)}${ANSI.reset}`,
           colWidth,
         ),
       );
     }
   }
 
-  const claudeClaims = snapshot.agents.claude.claimedFiles;
-  const geminiClaims = snapshot.agents.gemini.claimedFiles;
-  const cLabel = snapshot.agents.claude.profile?.displayName ?? 'Claude';
-  const gLabel = snapshot.agents.gemini.profile?.displayName ?? 'Gemini';
+  const claudeClaims = snapshot.agents.claude.claimedFiles.map(sanitizeInlineText);
+  const geminiClaims = snapshot.agents.gemini.claimedFiles.map(sanitizeInlineText);
+  const cLabel = sanitizeInlineText(
+    snapshot.agents.claude.profile?.displayName ?? 'Claude',
+  );
+  const gLabel = sanitizeInlineText(
+    snapshot.agents.gemini.profile?.displayName ?? 'Gemini',
+  );
 
-  lines.push(
+  radarLines.push(
     padVisible(
       `${ANSI.amber}▪ ${cLabel}:${ANSI.reset} ${
-        claudeClaims.length > 0 ? claudeClaims.join(', ') : `${ANSI.muted}(no claims)${ANSI.reset}`
+        claudeClaims.length > 0
+          ? `${ANSI.gold}${claudeClaims.join(', ')}${ANSI.reset}`
+          : `${ANSI.muted}(no claims)${ANSI.reset}`
       }`,
       colWidth,
     ),
   );
-  lines.push(
+  radarLines.push(
     padVisible(
       `${ANSI.cyan}▪ ${gLabel}:${ANSI.reset} ${
-        geminiClaims.length > 0 ? geminiClaims.join(', ') : `${ANSI.muted}(no claims)${ANSI.reset}`
+        geminiClaims.length > 0
+          ? `${ANSI.gold}${geminiClaims.join(', ')}${ANSI.reset}`
+          : `${ANSI.muted}(no claims)${ANSI.reset}`
       }`,
       colWidth,
     ),
@@ -197,27 +702,34 @@ function buildRightColumnLines(
 
   if (radar && radar.dirtyFiles.length > 0) {
     for (const f of radar.dirtyFiles.slice(0, 3)) {
+      const ownerId = f.claimedBy[0];
+      const ownerLabel =
+        ownerId === 'claude' || ownerId === 'gemini'
+          ? sanitizeInlineText(
+              snapshot.agents[ownerId].profile?.displayName ?? ownerId,
+            )
+          : 'claimed';
       const badge =
         f.state === 'conflict'
           ? `${ANSI.red}!CONFLICT${ANSI.reset}`
           : f.state === 'claimed'
-            ? `${ANSI.green}${f.claimedBy[0]}${ANSI.reset}`
+            ? `${ANSI.green}${ownerLabel}${ANSI.reset}`
             : `${ANSI.yellow}unclaimed${ANSI.reset}`;
-      lines.push(
+      radarLines.push(
         padVisible(
-          `  ${ANSI.gray}${f.gitCode.trim() || 'M'}${ANSI.reset} ${f.path} ${ANSI.muted}(${badge}${ANSI.muted})${ANSI.reset}`,
+          `  ${ANSI.gray}${sanitizeInlineText(f.gitCode.trim() || 'M')}${ANSI.reset} ${ANSI.gold}${sanitizeInlineText(f.path)}${ANSI.reset} ${ANSI.muted}(${badge}${ANSI.muted})${ANSI.reset}`,
           colWidth,
         ),
       );
     }
   } else {
-    lines.push(
+    radarLines.push(
       padVisible(`${ANSI.muted}  working tree clean${ANSI.reset}`, colWidth),
     );
   }
 
-  lines.push(padVisible(`${ANSI.muted}${'─'.repeat(Math.max(4, colWidth - 1))}${ANSI.reset}`, colWidth));
-  lines.push(
+  const boardLines: string[] = [];
+  boardLines.push(
     padVisible(
       `${ANSI.bold}${ANSI.amber}SQUAD BLACKBOARD (${snapshot.board.length})${ANSI.reset}`,
       colWidth,
@@ -225,14 +737,17 @@ function buildRightColumnLines(
   );
 
   if (snapshot.board.length === 0) {
-    lines.push(
+    boardLines.push(
       padVisible(
-        `${ANSI.muted}  /split, /duel, /baton or MCP squad_board${ANSI.reset}`,
+        `  ${ANSI.bold}${ANSI.mint}/split${ANSI.reset}${ANSI.muted}, ${ANSI.reset}${ANSI.bold}${ANSI.mint}/duel${ANSI.reset}${ANSI.muted}, ${ANSI.reset}${ANSI.bold}${ANSI.mint}/baton${ANSI.reset}${ANSI.muted} or MCP squad_board${ANSI.reset}`,
         colWidth,
       ),
     );
   } else {
-    for (const item of snapshot.board.slice(-5).reverse()) {
+    const totalBoard = snapshot.board.length;
+    const recentSlice = snapshot.board.slice(-5).reverse();
+    recentSlice.forEach((item, revIdx) => {
+      const num = totalBoard - revIdx;
       const icon =
         item.kind === 'baton'
           ? `${ANSI.yellow}⚑`
@@ -241,13 +756,33 @@ function buildRightColumnLines(
             : item.kind === 'finding'
               ? `${ANSI.red}◉`
               : `${ANSI.green}▫`;
-      lines.push(
+      boardLines.push(
         padVisible(
-          `${icon}${ANSI.reset} ${ANSI.white}[${item.kind}]${ANSI.reset} ${item.title}`,
+          `${icon}${ANSI.reset} ${ANSI.muted}#${num}${ANSI.reset} ${ANSI.white}[${sanitizeInlineText(item.kind)}]${ANSI.reset} ${sanitizeInlineText(item.title)}`,
           colWidth,
         ),
       );
-    }
+    });
+  }
+
+  const topBlock =
+    queueLines.length > 0 ? [...queueLines, divider, ...radarLines] : radarLines;
+
+  let lines: string[];
+  if (maxRows < 6 || topBlock.length + 1 + boardLines.length <= maxRows) {
+    lines = [...topBlock, divider, ...boardLines];
+  } else {
+    // Guarantee Blackboard always stays visible even in compact 12-row panes
+    const boardBudget = Math.max(
+      2,
+      Math.min(boardLines.length, Math.floor((maxRows - 1) * 0.4)),
+    );
+    const topBudget = Math.max(3, maxRows - 1 - boardBudget);
+    lines = [
+      ...topBlock.slice(0, topBudget),
+      divider,
+      ...boardLines.slice(0, boardBudget),
+    ];
   }
 
   while (lines.length < maxRows) {
@@ -256,13 +791,149 @@ function buildRightColumnLines(
   return lines.slice(0, maxRows);
 }
 
+function renderReaderModal(
+  reader: CockpitReaderState,
+  cols: number,
+  rows: number,
+): RenderedFrame {
+  const safeTitle = sanitizeInlineText(reader.title);
+  const safeSubtitle = sanitizeInlineText(reader.subtitle);
+  const header =
+    ` ${ANSI.bold}${ANSI.cyan}◆ READER${ANSI.reset} ` +
+    `${ANSI.white}${ANSI.bold}${safeTitle}${ANSI.reset}` +
+    (safeSubtitle ? ` ${ANSI.muted}│${ANSI.reset} ${ANSI.gray}${safeSubtitle}${ANSI.reset}` : '');
+  const row1 = `${ANSI.bgBar}${padVisible(header, cols)}${ANSI.reset}`;
+  const row2 = `${ANSI.muted}${'─'.repeat(cols)}${ANSI.reset}`;
+
+  const bodyHeight = Math.max(2, rows - 3);
+  const contentWidth = Math.max(20, cols - 4);
+  const cleanBody = sanitizeMultilineText(reader.body || '(empty)');
+
+  const wrappedLines: string[] = [];
+  let inCodeFence = false;
+  for (const rawLine of cleanBody.split('\n')) {
+    if (rawLine.trimStart().startsWith('```')) {
+      inCodeFence = !inCodeFence;
+      wrappedLines.push(`${ANSI.muted}${rawLine}${ANSI.reset}`);
+      continue;
+    }
+    if (!rawLine.trim()) {
+      wrappedLines.push('');
+      continue;
+    }
+    if (inCodeFence) {
+      wrappedLines.push(
+        ...wrapProseParagraph(rawLine, contentWidth, contentWidth, ANSI.sky),
+      );
+      continue;
+    }
+    if (/^#{1,3}\s/.test(rawLine)) {
+      wrappedLines.push(
+        ...wrapProseParagraph(
+          rawLine,
+          contentWidth,
+          contentWidth,
+          `${ANSI.bold}${ANSI.amber}`,
+        ),
+      );
+      continue;
+    }
+    wrappedLines.push(
+      ...wrapProseParagraph(rawLine, contentWidth, contentWidth, ANSI.white),
+    );
+  }
+
+  if (wrappedLines.length === 0) {
+    wrappedLines.push(`${ANSI.muted}(empty)${ANSI.reset}`);
+  }
+
+  const maxScroll = Math.max(0, wrappedLines.length - bodyHeight);
+  const top = Math.max(0, Math.min(reader.scrollTop, maxScroll));
+  const slice = wrappedLines.slice(top, top + bodyHeight);
+
+  const thumbSize =
+    wrappedLines.length <= bodyHeight
+      ? bodyHeight
+      : Math.max(1, Math.round((bodyHeight / wrappedLines.length) * bodyHeight));
+  const thumbStart =
+    maxScroll === 0
+      ? 0
+      : Math.min(
+          bodyHeight - thumbSize,
+          Math.round((top / maxScroll) * (bodyHeight - thumbSize)),
+        );
+
+  const bodyRows: string[] = [];
+  for (let i = 0; i < bodyHeight; i++) {
+    const line = slice[i] ?? '';
+    const barChar =
+      i >= thumbStart && i < thumbStart + thumbSize
+        ? `${ANSI.cyan}┃${ANSI.reset}`
+        : `${ANSI.muted}│${ANSI.reset}`;
+    bodyRows.push(`${padVisible(`  ${line}`, cols - 2)} ${barChar}`);
+  }
+
+  const endLine = Math.min(wrappedLines.length, top + bodyHeight);
+  const footer =
+    ` ${ANSI.bold}${ANSI.mint}Esc${ANSI.reset}${ANSI.gray}/q: close${ANSI.reset} ` +
+    `${ANSI.muted}│${ANSI.reset} ${ANSI.gray}↑↓ PgUp/PgDn Home/End: scroll${ANSI.reset} ` +
+    `${ANSI.muted}│${ANSI.reset} ${ANSI.cyan}Lines ${top + 1}–${endLine} of ${wrappedLines.length}${ANSI.reset}`;
+  const footerRow = `${ANSI.bgBar}${padVisible(footer, cols)}${ANSI.reset}`;
+
+  const allRows = [row1, row2, ...bodyRows, footerRow];
+  const ansi =
+    '\x1b[H' +
+    allRows.map((line) => `\x1b[2K${line}`).join('\r\n') +
+    `\x1b[${allRows.length};${cols}H`;
+
+  return { ansi, cursorRow: allRows.length, cursorCol: cols };
+}
+
+function buildLiveCommandHint(safeInput: string): string | null {
+  const trimmed = safeInput.trimStart();
+  if (!trimmed.startsWith('/')) return null;
+  const firstSpace = trimmed.indexOf(' ');
+  const cmdWord = firstSpace === -1 ? trimmed.slice(1) : trimmed.slice(1, firstSpace);
+  const exact = findCommand(cmdWord);
+  if (exact) {
+    const argStr = exact.args ? ` ${ANSI.sky}${exact.args}${ANSI.reset}` : '';
+    const tuiNote =
+      firstSpace === -1 && completeCommand(cmdWord, 'cockpit').length > 1
+        ? ` ${ANSI.muted}(Tab cycles matches)${ANSI.reset}`
+        : '';
+    return ` ${ANSI.bold}${ANSI.mint}/${exact.name}${ANSI.reset}${argStr} ${ANSI.muted}—${ANSI.reset} ${ANSI.silver}${exact.description}${ANSI.reset}${tuiNote}`;
+  }
+
+  if (firstSpace === -1) {
+    const matches = completeCommand(cmdWord, 'cockpit');
+    if (matches.length > 0) {
+      const chips = matches
+        .slice(0, 6)
+        .map((m) => `${ANSI.bold}${ANSI.mint}/${m.name}${ANSI.reset}`)
+        .join('  ');
+      return ` ${ANSI.muted}Tab complete:${ANSI.reset} ${chips}`;
+    }
+  }
+
+  return ` ${ANSI.red}⚠ Unknown command "/${sanitizeInlineText(cmdWord)}"${ANSI.reset} ${ANSI.muted}— press Tab or type${ANSI.reset} ${ANSI.bold}${ANSI.mint}/help${ANSI.reset}`;
+}
+
 export function renderCockpitFrame(state: CockpitRenderState): RenderedFrame {
   const cols = Math.max(48, state.cols || 100);
   const rows = Math.max(7, state.rows || 14);
+
+  if (state.reader) {
+    return renderReaderModal(state.reader, cols, rows);
+  }
+
   const { snapshot } = state;
 
-  const repoName = path.basename(snapshot.workspaceRoot) || 'workspace';
-  const branch = snapshot.radar?.isGitRepo ? snapshot.radar.branch : 'no-git';
+  const repoName = sanitizeInlineText(
+    path.basename(snapshot.workspaceRoot) || 'workspace',
+  );
+  const branch = sanitizeInlineText(
+    snapshot.radar?.isGitRepo ? snapshot.radar.branch : 'no-git',
+  );
   const relay = snapshot.relay;
 
   const relayTag = !relay.enabled
@@ -273,8 +944,14 @@ export function renderCockpitFrame(state: CockpitRenderState): RenderedFrame {
         ? `${ANSI.yellow}QUOTA-SHIELD${ANSI.reset}`
         : `${ANSI.green}AUTO${ANSI.reset}`;
 
+  const qCount = snapshot.queuedPrompts?.length ?? 0;
+  const queueTag =
+    qCount > 0
+      ? ` ${ANSI.muted}│${ANSI.reset} ${ANSI.yellow}QUEUE:${qCount}${ANSI.reset}`
+      : '';
+  // Never keep raw dashboard URLs in the long-lived header; `/web` mints a fresh single-use sign-in link
   const webTag = snapshot.webUrl
-    ? ` ${ANSI.muted}│${ANSI.reset} ${ANSI.cyan}${snapshot.webUrl.replace('http://', '')}${ANSI.reset}`
+    ? ` ${ANSI.muted}│${ANSI.reset} ${ANSI.bold}${ANSI.mint}/web${ANSI.reset}`
     : '';
 
   // Row 1: Top Header
@@ -283,14 +960,36 @@ export function renderCockpitFrame(state: CockpitRenderState): RenderedFrame {
     `${ANSI.white}${repoName}${ANSI.muted}:${branch}${ANSI.reset} ` +
     `${ANSI.muted}│${ANSI.reset} ${ANSI.gray}${snapshot.lineup.toUpperCase()}${ANSI.reset} ` +
     `${ANSI.muted}│${ANSI.reset} HOPS ${renderHopGauge(relay.hopCount, relay.maxHops)} [${relayTag}]` +
+    queueTag +
     webTag;
   const row1 = `${ANSI.bgBar}${padVisible(headerContent, cols)}${ANSI.reset}`;
 
-  // Row 2: Dual Agent Status + Radar Pulse
+  // Row 2: Dual Agent Status + Reason / Rescue Hint + Radar Pulse
   const cState = snapshot.agents.claude;
   const gState = snapshot.agents.gemini;
-  const cName = cState.profile?.displayName ?? 'Claude';
-  const gName = gState.profile?.displayName ?? 'Gemini';
+  const cName = sanitizeInlineText(cState.profile?.displayName ?? 'Claude');
+  const gName = sanitizeInlineText(gState.profile?.displayName ?? 'Gemini');
+
+  const formatAgentSlotSummary = (
+    name: string,
+    color: string,
+    agentState: SessionSnapshot['agents']['claude'],
+  ): string => {
+    const base = `${color}${ANSI.bold}${name}${ANSI.reset} ${renderStatusBadge(agentState.status)}`;
+    if (agentState.status === 'limited') {
+      const reason = agentState.statusReason
+        ? `${sanitizeInlineText(agentState.statusReason)} · `
+        : '';
+      return `${base} ${ANSI.red}(${reason}run ${ANSI.bold}${ANSI.mint}/baton${ANSI.reset}${ANSI.red})${ANSI.reset}`;
+    }
+    if (agentState.status === 'waiting') {
+      const reason = agentState.statusReason
+        ? sanitizeInlineText(agentState.statusReason)
+        : 'dialog open';
+      return `${base} ${ANSI.violet}(${reason})${ANSI.reset}`;
+    }
+    return `${base} ${ANSI.muted}(${agentState.claimedFiles.length} claims)${ANSI.reset}`;
+  };
 
   const conflictCount = snapshot.radar?.claimConflicts.length ?? 0;
   const unclaimedCount = snapshot.radar?.undeclaredEdits.length ?? 0;
@@ -302,19 +1001,90 @@ export function renderCockpitFrame(state: CockpitRenderState): RenderedFrame {
         : `${ANSI.green}✓ RADAR CLEAN${ANSI.reset}`;
 
   const statusLine =
-    ` ${ANSI.amber}${ANSI.bold}${cName}${ANSI.reset} ${renderStatusBadge(cState.status)} ` +
-    `${ANSI.muted}(${cState.claimedFiles.length} claims)${ANSI.reset}  ` +
+    ` ${formatAgentSlotSummary(cName, ANSI.amber, cState)}  ` +
     `${ANSI.muted}│${ANSI.reset}  ` +
-    `${ANSI.cyan}${ANSI.bold}${gName}${ANSI.reset} ${renderStatusBadge(gState.status)} ` +
-    `${ANSI.muted}(${gState.claimedFiles.length} claims)${ANSI.reset}  ` +
+    `${formatAgentSlotSummary(gName, ANSI.cyan, gState)}  ` +
     `${ANSI.muted}│${ANSI.reset}  ${radarBadge}`;
-  const row2 = padVisible(statusLine, cols);
+  const statusRows =
+    visibleLength(statusLine) <= cols
+      ? [padVisible(statusLine, cols)]
+      : [
+          padVisible(
+            ` ${formatAgentSlotSummary(cName, ANSI.amber, cState)}  ${ANSI.muted}│${ANSI.reset}  ${radarBadge}`,
+            cols,
+          ),
+          padVisible(` ${formatAgentSlotSummary(gName, ANSI.cyan, gState)}`, cols),
+        ];
 
-  // Row 3: Separator
-  const row3 = `${ANSI.muted}${'─'.repeat(cols)}${ANSI.reset}`;
+  // Separator after header + status rows
+  const sepRow = `${ANSI.muted}${'─'.repeat(cols)}${ANSI.reset}`;
 
-  // Body rows (rows - 5: row1, row2, row3, hintBar, inputRow)
-  const bodyHeight = Math.max(2, rows - 5);
+  // Multi-line Word-Wrapped & Syntax-Highlighted Prompt Bar (compute first so bodyHeight adapts!)
+  const targetLabel =
+    state.target === 'both'
+      ? `${ANSI.violet}${ANSI.bold}[@BOTH ▸]${ANSI.reset}`
+      : state.target === 'claude'
+        ? `${ANSI.amber}${ANSI.bold}[@${cName.toUpperCase()} ▸]${ANSI.reset}`
+        : `${ANSI.cyan}${ANSI.bold}[@${gName.toUpperCase()} ▸]${ANSI.reset}`;
+
+  const prefix = ` ${targetLabel} `;
+  const prefixCols = visibleLength(prefix);
+  const contPrefix = `${' '.repeat(Math.max(1, prefixCols - 2))}${ANSI.muted}↳${ANSI.reset} `;
+  const availInputCols = Math.max(10, cols - prefixCols - 1);
+
+  const safeInput = sanitizeInlineText(state.inputBuffer);
+  const wrappedPrompt = wrapHighlightedText(
+    safeInput,
+    availInputCols,
+    availInputCols,
+    { inComposer: true, baseTextColor: ANSI.white, rowBg: ANSI.bgPrompt },
+  );
+
+  const clampedCursor = Math.max(
+    0,
+    Math.min(state.cursorIndex, wrappedPrompt.totalCodePoints),
+  );
+  const inputCodePoints = Array.from(safeInput);
+
+  // Locate exact wrapped visual line & column for clampedCursor
+  let cursorWrapLine = wrappedPrompt.lines.length - 1;
+  let cursorColInLine = wrappedPrompt.lines[cursorWrapLine]!.cols;
+
+  for (let li = 0; li < wrappedPrompt.lines.length; li++) {
+    const ln = wrappedPrompt.lines[li]!;
+    if (clampedCursor < ln.endCp || (clampedCursor === ln.endCp && li === wrappedPrompt.lines.length - 1)) {
+      cursorWrapLine = li;
+      let colSum = 0;
+      for (let ci = ln.startCp; ci < clampedCursor; ci++) {
+        colSum += codePointWidth(inputCodePoints[ci]!.codePointAt(0)!);
+      }
+      cursorColInLine = colSum;
+      break;
+    }
+  }
+
+  const maxPromptRows = Math.max(1, Math.min(4, Math.floor((rows - 5) / 2) || 1));
+  const visiblePromptCount = Math.min(maxPromptRows, wrappedPrompt.lines.length);
+  let promptWinStart = 0;
+  if (cursorWrapLine >= visiblePromptCount) {
+    promptWinStart = cursorWrapLine - visiblePromptCount + 1;
+  }
+  const visiblePromptSlice = wrappedPrompt.lines.slice(
+    promptWinStart,
+    promptWinStart + visiblePromptCount,
+  );
+
+  const inputRows = visiblePromptSlice.map((ln, idx) => {
+    const actualLineIdx = promptWinStart + idx;
+    const rowLead = actualLineIdx === 0 ? prefix : contPrefix;
+    const used = prefixCols + ln.cols;
+    const padSpaces = Math.max(0, cols - used);
+    return `${ANSI.bgPrompt}${rowLead}${ln.ansi}${' '.repeat(padSpaces)}${ANSI.reset}`;
+  });
+
+  // Body rows adjust automatically as multi-line wrapped input or wrapped status rows grow
+  const topChromeRows = 1 + statusRows.length + 1;
+  const bodyHeight = Math.max(2, rows - topChromeRows - 1 - inputRows.length);
   const twoColumn = cols >= 96 && bodyHeight >= 4;
   const rightWidth = twoColumn ? Math.min(44, Math.floor(cols * 0.35)) : 0;
   const leftWidth = twoColumn ? cols - rightWidth - 3 : cols - 1;
@@ -322,12 +1092,19 @@ export function renderCockpitFrame(state: CockpitRenderState): RenderedFrame {
   const allFeedLines: string[] = [];
   if (snapshot.recentMessages.length === 0) {
     allFeedLines.push(
-      `${ANSI.muted}  Squad channel ready. Type a prompt or run /split, /duel, /review, /baton, /conserve, /web.${ANSI.reset}`,
+      `  ${ANSI.muted}Squad channel ready. Type a prompt or run${ANSI.reset} ` +
+        `${ANSI.bold}${ANSI.mint}/split${ANSI.reset}${ANSI.muted},${ANSI.reset} ` +
+        `${ANSI.bold}${ANSI.mint}/duel${ANSI.reset}${ANSI.muted},${ANSI.reset} ` +
+        `${ANSI.bold}${ANSI.mint}/review${ANSI.reset}${ANSI.muted},${ANSI.reset} ` +
+        `${ANSI.bold}${ANSI.mint}/baton${ANSI.reset}${ANSI.muted},${ANSI.reset} ` +
+        `${ANSI.bold}${ANSI.mint}/web${ANSI.reset}`,
     );
   } else {
-    for (const msg of snapshot.recentMessages) {
-      allFeedLines.push(...formatMessageLines(msg, leftWidth));
-    }
+    snapshot.recentMessages.forEach((msg, idx) => {
+      allFeedLines.push(
+        ...formatMessageLines(msg, idx + 1, leftWidth, snapshot),
+      );
+    });
   }
 
   const maxOffset = Math.max(0, allFeedLines.length - bodyHeight);
@@ -354,39 +1131,32 @@ export function renderCockpitFrame(state: CockpitRenderState): RenderedFrame {
     }
   }
 
-  // Row N-1: Hint / Flash Bar
+  // Hint / Live Command Signature / Flash Bar
+  const liveCmdHint = buildLiveCommandHint(safeInput);
   const defaultHints =
-    ' Tab:target │ /split  /duel  /review  /baton  /conserve  /pause  /resume  /hops  /web  /focus  /quit';
-  const flashLine = state.statusFlash
-    ? ` ${ANSI.cyan}▸ ${state.statusFlash}${ANSI.reset}`
-    : `${ANSI.muted}${defaultHints}${ANSI.reset}`;
+    ` ${ANSI.gray}Tab:complete/target${ANSI.reset} ${ANSI.muted}│${ANSI.reset} ` +
+    `${ANSI.bold}${ANSI.mint}/split${ANSI.reset}  ` +
+    `${ANSI.bold}${ANSI.mint}/duel${ANSI.reset}  ` +
+    `${ANSI.bold}${ANSI.mint}/review${ANSI.reset}  ` +
+    `${ANSI.bold}${ANSI.mint}/baton${ANSI.reset}  ` +
+    `${ANSI.bold}${ANSI.mint}/queue${ANSI.reset}  ` +
+    `${ANSI.bold}${ANSI.mint}/msg${ANSI.reset}  ` +
+    `${ANSI.bold}${ANSI.mint}/board${ANSI.reset}  ` +
+    `${ANSI.bold}${ANSI.mint}/idle${ANSI.reset}  ` +
+    `${ANSI.bold}${ANSI.mint}/web${ANSI.reset}  ` +
+    `${ANSI.bold}${ANSI.mint}/quit${ANSI.reset}`;
+
+  const flashLine = liveCmdHint
+    ? liveCmdHint
+    : state.statusFlash
+      ? ` ${ANSI.cyan}▸${ANSI.reset} ${formatInlineProseWithCommands(sanitizeInlineText(state.statusFlash), ANSI.cyan)}`
+      : defaultHints;
   const hintRow = `${ANSI.bgBar}${padVisible(flashLine, cols)}${ANSI.reset}`;
 
-  // Row N: Interactive Prompt Bar
-  const targetLabel =
-    state.target === 'both'
-      ? `${ANSI.white}${ANSI.bold}[@BOTH ▸]${ANSI.reset}`
-      : state.target === 'claude'
-        ? `${ANSI.amber}${ANSI.bold}[@${cName.toUpperCase()} ▸]${ANSI.reset}`
-        : `${ANSI.cyan}${ANSI.bold}[@${gName.toUpperCase()} ▸]${ANSI.reset}`;
-
-  const prefix = ` ${targetLabel} `;
-  const prefixCols = visibleLength(prefix);
-  const availInputCols = Math.max(8, cols - prefixCols - 1);
-
-  let windowStart = 0;
-  if (state.cursorIndex >= availInputCols) {
-    windowStart = state.cursorIndex - availInputCols + 1;
-  }
-  const slicedInput = state.inputBuffer.slice(
-    windowStart,
-    windowStart + availInputCols,
-  );
-  const inputRow = `${ANSI.bgPrompt}${padVisible(`${prefix}${ANSI.white}${slicedInput}${ANSI.reset}`, cols)}${ANSI.reset}`;
-
-  const allRows = [row1, row2, row3, ...bodyRows, hintRow, inputRow];
-  const cursorRow = allRows.length;
-  const cursorCol = Math.min(cols, prefixCols + (state.cursorIndex - windowStart) + 1);
+  const allRows = [row1, ...statusRows, sepRow, ...bodyRows, hintRow, ...inputRows];
+  const cursorRowInPrompt = cursorWrapLine - promptWinStart;
+  const cursorRow = topChromeRows + bodyRows.length + 1 + cursorRowInPrompt + 1;
+  const cursorCol = Math.min(cols, prefixCols + cursorColInLine + 1);
 
   const ansi =
     '\x1b[H' +

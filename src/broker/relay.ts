@@ -7,6 +7,14 @@ import {
 } from '../shared/protocol.js';
 import type { SessionStateStore } from './state.js';
 
+/** How long a woken agent has to report in before queued messages are retried. */
+const WAKE_GRACE_MS = 5_000;
+/** After Esc the human is about to type, so nothing automatic may land in the input box. */
+const INTERRUPT_GRACE_MS = 10_000;
+
+/** Why automatic delivery to an agent is on hold. */
+export type HoldReason = 'delivery' | 'interrupt';
+
 export interface PeerSendResult {
   message: PeerMessage;
   wakeTriggered: boolean;
@@ -24,10 +32,17 @@ export interface PollStopResult {
 export class RelayEngine {
   private readonly store: SessionStateStore;
   private readonly onWakeAgent?: WakeHandler;
+  private readonly holds = new Map<AgentId, { timer: NodeJS.Timeout; reason: HoldReason }>();
+  private readonly onHoldExpired?: (agent: AgentId) => void;
 
-  constructor(store: SessionStateStore, onWakeAgent?: WakeHandler) {
+  constructor(
+    store: SessionStateStore,
+    onWakeAgent?: WakeHandler,
+    onHoldExpired?: (agent: AgentId) => void,
+  ) {
     this.store = store;
     this.onWakeAgent = onWakeAgent;
+    this.onHoldExpired = onHoldExpired;
   }
 
   private isShieldedByQuotaConservation(target: AgentId, kind: PeerMessageKind): boolean {
@@ -46,7 +61,6 @@ export class RelayEngine {
     body: string;
     filesChanged?: string[];
   }): Promise<PeerSendResult> {
-    const targetState = this.store.getAgent(input.to);
     const currentRelay = this.store.getRelay();
 
     const message = this.store.appendPeerMessage({
@@ -70,133 +84,136 @@ export class RelayEngine {
       return { message, wakeTriggered: false, relay };
     }
 
-    if (targetState.status !== 'idle') {
-      return {
-        message,
-        wakeTriggered: false,
-        relay: this.store.getRelay(),
-      };
-    }
+    const wakeTriggered = await this.wakeForPending(input.to);
+    return {
+      message: this.store.getMessage(message.id) ?? message,
+      wakeTriggered,
+      relay: this.store.getRelay(),
+    };
+  }
 
-    if (!currentRelay.enabled) {
-      return {
-        message,
-        wakeTriggered: false,
-        relay: this.store.getRelay(),
-      };
-    }
+  /** The agent reported in, so any wake we sent has been consumed (or superseded). */
+  noteAgentActivity(agent: AgentId): void {
+    clearTimeout(this.holds.get(agent)?.timer);
+    this.holds.delete(agent);
+  }
 
-    if (currentRelay.hopCount >= currentRelay.maxHops) {
-      const relay = this.store.mutateRelay((r) => {
-        r.pausedReason = 'hop_limit_reached';
-      });
-      return {
-        message,
-        wakeTriggered: false,
-        relay,
-      };
-    }
+  holdReason(agent: AgentId): HoldReason | undefined {
+    return this.holds.get(agent)?.reason;
+  }
 
-    // Reserve hop and mark wakeDispatched prior to calling wake handler
-    const nextHop = currentRelay.hopCount + 1;
-    this.store.mutateRelay((r) => {
-      r.hopCount = nextHop;
-      if (r.pausedReason === 'hop_limit_reached') {
-        delete r.pausedReason;
-      }
-    });
-    const optimisticMsg =
-      this.store.updateMessage(message.id, (m) => {
-        m.wakeDispatched = true;
-        m.hop = nextHop;
-      }) ?? message;
+  /** Pauses automatic delivery until the agent reports in or the grace period ends. */
+  hold(agent: AgentId, reason: HoldReason): void {
+    this.noteAgentActivity(agent);
+    const timer = setTimeout(
+      () => {
+        this.holds.delete(agent);
+        this.onHoldExpired?.(agent);
+        void this.wakeForPending(agent);
+      },
+      reason === 'interrupt' ? INTERRUPT_GRACE_MS : WAKE_GRACE_MS,
+    );
+    timer.unref();
+    this.holds.set(agent, { timer, reason });
+  }
 
-    if (!this.onWakeAgent) {
-      const revertedRelay = this.store.mutateRelay((r) => {
-        r.hopCount = Math.max(0, r.hopCount - 1);
-      });
-      const revertedMsg =
-        this.store.updateMessage(message.id, (m) => {
-          m.wakeDispatched = false;
-          m.hop = revertedRelay.hopCount;
-        }) ?? optimisticMsg;
-      return {
-        message: revertedMsg,
-        wakeTriggered: false,
-        relay: revertedRelay,
-      };
-    }
+  dispose(): void {
+    for (const { timer } of this.holds.values()) clearTimeout(timer);
+    this.holds.clear();
+  }
 
-    const senderName =
-      this.store.getAgent(input.from).profile?.displayName ?? input.from;
-    const prompt = `[dev-squad relay ${nextHop}/${currentRelay.maxHops}] ${senderName} (${input.from}) sent a ${input.kind}: "${input.summary}". Call peer_inbox() right away to read and handle it.`;
+  /**
+   * Wake an idle agent once for everything queued for it. Messages that arrive before the agent
+   * reports back stay queued and are delivered by its Stop hook, or by the grace-period retry.
+   */
+  async wakeForPending(target: AgentId): Promise<boolean> {
+    const relay = this.store.getRelay();
+    if (!this.onWakeAgent || !relay.enabled) return false;
+    if (this.store.getAgent(target).status !== 'idle') return false;
 
-    try {
-      const wakeResult = await this.onWakeAgent({
-        sessionId: this.store.sessionId,
-        target: input.to,
-        prompt,
-        messageId: message.id,
-        hop: nextHop,
-        maxHops: currentRelay.maxHops,
-      });
+    const { eligible } = this.findUndelivered(target);
+    const latest = eligible[eligible.length - 1];
+    if (!latest) return false;
 
-      if (!wakeResult.delivered) {
-        const revertedRelay = this.store.mutateRelay((r) => {
-          r.hopCount = Math.max(0, r.hopCount - 1);
+    if (relay.hopCount >= relay.maxHops) {
+      if (relay.pausedReason !== 'hop_limit_reached') {
+        this.store.mutateRelay((r) => {
+          r.pausedReason = 'hop_limit_reached';
         });
-        const revertedMsg =
-          this.store.updateMessage(message.id, (m) => {
-            m.wakeDispatched = false;
-            m.hop = revertedRelay.hopCount;
-          }) ?? optimisticMsg;
-        return {
-          message: revertedMsg,
-          wakeTriggered: false,
-          relay: revertedRelay,
-        };
       }
+      return false;
+    }
 
-      return {
-        message: optimisticMsg,
-        wakeTriggered: true,
-        relay: this.store.getRelay(),
-      };
+    if (this.holds.has(target)) return false;
+
+    // Reserve the hop and the messages before awaiting tmux.
+    const hop = relay.hopCount + 1;
+    const ids = eligible.map((m) => m.id);
+    this.store.mutateRelay((r) => {
+      r.hopCount = hop;
+      if (r.pausedReason === 'hop_limit_reached') delete r.pausedReason;
+    });
+    this.store.setWakeDispatched(ids, true, hop);
+    this.hold(target, 'delivery');
+
+    const sender =
+      this.store.getAgent(latest.from as AgentId).profile?.displayName ?? latest.from;
+    const more = eligible.length > 1 ? ` (+${eligible.length - 1} more queued)` : '';
+    const prompt = `[dev-squad relay ${hop}/${relay.maxHops}] ${sender} (${latest.from}) sent a ${latest.kind}: "${latest.summary}"${more}. Call peer_inbox() right away to read and handle it.`;
+
+    let delivered = false;
+    try {
+      const result = await this.onWakeAgent({
+        sessionId: this.store.sessionId,
+        target,
+        prompt,
+        messageId: latest.id,
+        hop,
+        maxHops: relay.maxHops,
+      });
+      delivered = result.delivered;
     } catch {
-      const revertedRelay = this.store.mutateRelay((r) => {
+      delivered = false;
+    }
+
+    if (!delivered) {
+      this.noteAgentActivity(target);
+      const reverted = this.store.mutateRelay((r) => {
         r.hopCount = Math.max(0, r.hopCount - 1);
       });
-      const revertedMsg =
-        this.store.updateMessage(message.id, (m) => {
-          m.wakeDispatched = false;
-          m.hop = revertedRelay.hopCount;
-        }) ?? optimisticMsg;
-      return {
-        message: revertedMsg,
-        wakeTriggered: false,
-        relay: revertedRelay,
-      };
+      this.store.setWakeDispatched(ids, false, reverted.hopCount);
     }
+    return delivered;
+  }
+
+  private findUndelivered(agent: AgentId): {
+    eligible: PeerMessage[];
+    shieldedCount: number;
+    allUnreadPeerCount: number;
+  } {
+    return this.store.findUndeliveredPeerMessages({
+      agent,
+      filter: (msg) =>
+        !this.isShieldedByQuotaConservation(agent, msg.kind as PeerMessageKind),
+    });
   }
 
   pollStop(agent: AgentId): PollStopResult {
     const relay = this.store.getRelay();
+    this.noteAgentActivity(agent);
     const { eligible, shieldedCount, allUnreadPeerCount } =
-      this.store.claimUnreadPeerMessagesForStop({
-        agent,
-        filter: (msg) =>
-          !this.isShieldedByQuotaConservation(
-            agent,
-            msg.kind as PeerMessageKind,
-          ),
-      });
+      this.findUndelivered(agent);
 
     if (eligible.length > 0 && relay.enabled && relay.hopCount < relay.maxHops) {
       const nextHop = relay.hopCount + 1;
       const updatedRelay = this.store.mutateRelay((r) => {
         r.hopCount = nextHop;
       });
-      const delivered = this.store.markMessagesDeliveredOnStop(eligible, nextHop);
+      const delivered = this.store.markMessagesDeliveredOnStop(
+        agent,
+        eligible,
+        nextHop,
+      );
       this.store.setAgentStatus(agent, 'busy');
 
       const formattedMessages = delivered

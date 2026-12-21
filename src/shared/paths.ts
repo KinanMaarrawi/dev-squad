@@ -37,6 +37,7 @@ export function getSessionDir(sessionId: string): string {
 
 export function getRuntimeDir(): string {
   let dir: string;
+  let inSharedTmp = false;
   if (process.env.DEV_SQUAD_RUNTIME_DIR) {
     dir = process.env.DEV_SQUAD_RUNTIME_DIR;
   } else if (
@@ -45,6 +46,7 @@ export function getRuntimeDir(): string {
   ) {
     dir = path.join(process.env.XDG_RUNTIME_DIR, 'dev-squad');
   } else {
+    inSharedTmp = true;
     const uid = process.getuid?.() ?? 0;
     const osTmpCandidate = path.join(os.tmpdir(), `dev-squad-${uid}`);
     // On macOS os.tmpdir() is /var/folders/.../T (~50 chars); prefer /tmp if shorter so sockets stay << 104 bytes
@@ -54,6 +56,14 @@ export function getRuntimeDir(): string {
         : osTmpCandidate;
   }
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  if (inSharedTmp && process.getuid) {
+    // Another user could have created this predictable path first.
+    const stat = fs.lstatSync(dir);
+    if (!stat.isDirectory() || stat.uid !== process.getuid()) {
+      throw new Error(`Runtime directory ${dir} is not owned by the current user`);
+    }
+    if ((stat.mode & 0o077) !== 0) fs.chmodSync(dir, 0o700);
+  }
   return dir;
 }
 
@@ -84,7 +94,9 @@ export function resolveActiveSession(opts?: {
   workspaceRoot?: string;
 }): ResolvedActiveSession | null {
   const explicitSessionId = opts?.sessionId || process.env.DEV_SQUAD_SESSION_ID;
-  const explicitSocketPath = opts?.socketPath || process.env.DEV_SQUAD_SOCKET;
+  // An explicit session id must not be paired with a different session's socket from the env.
+  const explicitSocketPath =
+    opts?.socketPath || (opts?.sessionId ? undefined : process.env.DEV_SQUAD_SOCKET);
 
   if (explicitSessionId && explicitSocketPath) {
     if (isSocketFileLive(explicitSocketPath)) {
@@ -115,6 +127,9 @@ export function resolveActiveSession(opts?: {
       socketPath: explicitSocketPath,
     };
   }
+
+  // The caller named a session and it is gone: never attach to a different one.
+  if (explicitSessionId || explicitSocketPath) return null;
 
   const sessionsDir = getSessionsDir();
   if (!fs.existsSync(sessionsDir)) {

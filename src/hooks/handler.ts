@@ -5,9 +5,23 @@ import type { PollStopResult } from '../broker/relay.js';
 import { resolveActiveSession } from '../shared/paths.js';
 import {
   type AgentId,
+  type AgentRunStatus,
   type SquadLineup,
   buildDualAgentPrompt,
 } from '../shared/protocol.js';
+
+const LIMIT_REASONS: Record<string, string> = {
+  rate_limit: 'Usage limit reached',
+  billing_error: 'Billing problem',
+  authentication_failed: 'Signed out: run /login in its pane',
+  oauth_org_not_allowed: 'Account not allowed by the organisation',
+  account_on_hold: 'Account on hold',
+  cloud_credential_error: 'Cloud credentials need attention',
+  model_not_found: 'Model not available',
+  server_error: 'Claude servers returned an error',
+  max_output_tokens: 'Reply hit the output limit',
+  invalid_request: 'Request was rejected',
+};
 
 export interface HookIoOverride {
   stdinText?: string;
@@ -158,17 +172,15 @@ export async function runHookCli(
       }
 
       if (event === 'Stop') {
-        const continuationActive = payload.continuationActive === true;
         const terminationReason =
           typeof payload.terminationReason === 'string'
             ? payload.terminationReason
             : undefined;
 
         if (
-          continuationActive ||
-          (terminationReason !== undefined &&
-            terminationReason.length > 0 &&
-            terminationReason !== 'NO_TOOL_CALL')
+          terminationReason !== undefined &&
+          terminationReason.length > 0 &&
+          terminationReason !== 'NO_TOOL_CALL'
         ) {
           await brokerRequest(
             socketPath,
@@ -180,6 +192,7 @@ export async function runHookCli(
           return emit({});
         }
 
+        // Continued turns poll too: the hop cap, not this hook, prevents endless relays.
         const stopRes = await brokerRequest<PollStopResult>(
           socketPath,
           'POST',
@@ -205,40 +218,68 @@ export async function runHookCli(
       const claudeAgent: AgentId =
         env.DEV_SQUAD_AGENT === 'gemini' ? 'gemini' : 'claude';
 
-      if (event === 'SessionStart') {
+      const report = async (
+        status: AgentRunStatus,
+        extra: { reason?: string; onlyIf?: AgentRunStatus[]; interrupted?: boolean } = {},
+      ): Promise<number> => {
         await brokerRequest(
           socketPath,
           'POST',
           '/agents/status',
-          { agent: claudeAgent, status: 'idle' },
+          { agent: claudeAgent, status, ...extra },
           1500,
         );
         return emit({});
+      };
+
+      if (event === 'SessionStart') {
+        // Compaction re-fires SessionStart, possibly mid-turn: keep the current status.
+        return payload.source === 'compact' ? emit({}) : report('idle');
       }
 
-      if (event === 'UserPromptSubmit') {
-        await brokerRequest(
-          socketPath,
-          'POST',
-          '/agents/status',
-          { agent: claudeAgent, status: 'busy' },
-          1500,
-        );
-        return emit({});
+      if (event === 'UserPromptSubmit') return report('busy');
+
+      if (event === 'PermissionRequest') {
+        const tool = typeof payload.tool_name === 'string' ? payload.tool_name : 'a tool';
+        return report('waiting', { reason: `Asking permission to use ${tool}` });
+      }
+
+      if (event === 'Notification') {
+        // Sent about a minute after a turn ended, so never let it hide a usage limit.
+        if (payload.notification_type === 'idle_prompt') {
+          return report('idle', { onlyIf: ['busy', 'waiting'] });
+        }
+        return report('waiting', {
+          reason: typeof payload.message === 'string' ? payload.message : 'Needs your answer',
+          onlyIf: ['starting', 'idle', 'busy'],
+        });
+      }
+
+      // The dialog was answered. Runs in the background, so it may arrive after Stop.
+      if (event === 'PostToolUse' || event === 'PostToolUseFailure') {
+        return report('busy', { onlyIf: ['waiting'] });
+      }
+
+      if (event === 'Interrupt') {
+        return report('idle', { reason: 'Interrupted', interrupted: true });
+      }
+
+      if (event === 'StopFailure') {
+        const error = typeof payload.error === 'string' ? payload.error : 'unknown';
+        if (error === 'max_output_tokens' || error === 'invalid_request') {
+          return report('idle', { reason: LIMIT_REASONS[error] });
+        }
+        return report('limited', { reason: LIMIT_REASONS[error] ?? 'Stopped by an API error' });
+      }
+
+      if (event === 'SessionEnd') {
+        // /clear and /resume start a new session straight away.
+        if (payload.reason === 'clear' || payload.reason === 'resume') return emit({});
+        return report('offline', { reason: 'Exited' });
       }
 
       if (event === 'Stop') {
-        if (payload.stop_hook_active === true) {
-          await brokerRequest(
-            socketPath,
-            'POST',
-            '/agents/status',
-            { agent: claudeAgent, status: 'idle' },
-            1500,
-          );
-          return emit({});
-        }
-
+        // Continued turns (stop_hook_active) poll too: the hop cap prevents endless relays.
         const stopRes = await brokerRequest<PollStopResult>(
           socketPath,
           'POST',

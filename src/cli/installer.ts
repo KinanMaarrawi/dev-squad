@@ -2,7 +2,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 export interface InstallOptions {
   homeDir?: string;
@@ -27,6 +27,7 @@ export interface UninstallResult {
   removedPlugin: boolean;
   updatedGeminiConfig: boolean;
   purgedDirs: string[];
+  skippedDirs?: string[];
 }
 
 export function resolveDistRoot(): string {
@@ -100,7 +101,7 @@ export function installGlobalDevSquad(
 
   const wrapperScript = [
     `#!${nodeBinary}`,
-    `import(${JSON.stringify(`file://${cliEntry}`)})`,
+    `import(${JSON.stringify(pathToFileURL(cliEntry).href)})`,
     `  .then((mod) => mod.runCli())`,
     `  .then((code) => { process.exitCode = code; })`,
     `  .catch((err) => {`,
@@ -265,14 +266,53 @@ export function uninstallGlobalDevSquad(
   }
 
   const purgedDirs: string[] = [];
+  const skippedDirs: string[] = [];
   if (options.purgeState) {
-    for (const dir of [
-      path.join(homeDir, '.local', 'state', 'dev-squad'),
-      path.join(homeDir, '.local', 'share', 'dev-squad'),
-    ]) {
-      if (fs.existsSync(dir)) {
-        fs.rmSync(dir, { recursive: true, force: true });
-        purgedDirs.push(dir);
+    const stateDir =
+      !options.homeDir && process.env.DEV_SQUAD_STATE_DIR
+        ? path.resolve(process.env.DEV_SQUAD_STATE_DIR)
+        : path.join(homeDir, '.local', 'state', 'dev-squad');
+    const installDir =
+      !options.homeDir && process.env.DEV_SQUAD_INSTALL_DIR
+        ? path.resolve(process.env.DEV_SQUAD_INSTALL_DIR)
+        : path.join(homeDir, '.local', 'share', 'dev-squad');
+
+    if (fs.existsSync(stateDir)) {
+      if (fs.existsSync(path.join(stateDir, '.git'))) {
+        skippedDirs.push(stateDir);
+      } else {
+        const sessionsSubdir = path.join(stateDir, 'sessions');
+        let removedSessions = false;
+        if (fs.existsSync(sessionsSubdir)) {
+          if (fs.existsSync(path.join(sessionsSubdir, '.git'))) {
+            skippedDirs.push(sessionsSubdir);
+          } else {
+            fs.rmSync(sessionsSubdir, { recursive: true, force: true });
+            removedSessions = true;
+          }
+        }
+        try {
+          // Only remove parent stateDir if completely empty; never delete unrelated files
+          fs.rmdirSync(stateDir);
+          purgedDirs.push(stateDir);
+        } catch {
+          if (removedSessions) {
+            purgedDirs.push(sessionsSubdir);
+          }
+          skippedDirs.push(stateDir);
+        }
+      }
+    }
+
+    if (fs.existsSync(installDir)) {
+      if (
+        fs.existsSync(path.join(installDir, '.git')) ||
+        !isRecognizedDevSquadInstall(installDir)
+      ) {
+        skippedDirs.push(installDir);
+      } else {
+        fs.rmSync(installDir, { recursive: true, force: true });
+        purgedDirs.push(installDir);
       }
     }
   }
@@ -282,5 +322,21 @@ export function uninstallGlobalDevSquad(
     removedPlugin,
     updatedGeminiConfig,
     purgedDirs,
+    ...(skippedDirs.length > 0 ? { skippedDirs } : {}),
   };
+}
+
+function isRecognizedDevSquadInstall(dir: string): boolean {
+  try {
+    const pkgPath = path.join(dir, 'package.json');
+    if (fs.existsSync(pkgPath)) {
+      const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as {
+        name?: unknown;
+      };
+      if (pkg.name === 'dev-squad') return true;
+    }
+    return fs.existsSync(path.join(dir, 'dist', 'src', 'cli', 'index.js'));
+  } catch {
+    return false;
+  }
 }

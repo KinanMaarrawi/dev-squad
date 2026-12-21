@@ -40,6 +40,7 @@ export class TmuxController {
   readonly sessionName: string;
   readonly tmuxSocketName?: string;
   private panes?: TmuxPaneIds;
+  private windowTarget?: string;
 
   constructor(sessionName: string, tmuxSocketName?: string) {
     this.sessionName = sessionName;
@@ -59,6 +60,16 @@ export class TmuxController {
   }
 
   createThreePaneLayout(spec: TmuxWorkspaceSpec): TmuxPaneIds {
+    try {
+      return this.buildLayout(spec);
+    } catch (err) {
+      // Never leave agents running in a half-built session.
+      this.killSession();
+      throw err;
+    }
+  }
+
+  private buildLayout(spec: TmuxWorkspaceSpec): TmuxPaneIds {
     const cols = String(spec.width ?? 160);
     const rows = String(spec.height ?? 48);
 
@@ -79,6 +90,9 @@ export class TmuxController {
       rows,
       spec.leftCommand,
     ]);
+
+    // Address the window by pane id: its index depends on the user's base-index.
+    this.windowTarget = claudePaneId;
 
     // 2. Top-right pane (gemini / omega slot)
     const geminiPaneId = this.exec([
@@ -105,7 +119,7 @@ export class TmuxController {
       '-F',
       '#{pane_id}',
       '-t',
-      `${this.sessionName}:0`,
+      claudePaneId,
       '-c',
       spec.workspaceRoot,
       spec.cockpitCommand,
@@ -227,7 +241,7 @@ export class TmuxController {
       this.exec([
         'set-window-option',
         '-t',
-        `${this.sessionName}:0`,
+        this.windowTarget ?? this.sessionName,
         key,
         value,
       ]);

@@ -1,7 +1,12 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { scanGitRadar } from '../shared/git-radar.js';
+import {
+  type GitScan,
+  buildRadarSnapshot,
+  emptyGitScan,
+  scanGitAsync,
+} from '../shared/git-radar.js';
 import { getSessionDir } from '../shared/paths.js';
 import {
   type AgentId,
@@ -45,6 +50,20 @@ interface PersistedSessionFile {
   board: BoardItem[];
 }
 
+function isUnreadBy(msg: PeerMessage, agent: AgentId): boolean {
+  return !msg.readBy?.[agent];
+}
+
+/** `readAt` is only set once every agent the message was addressed to has read it. */
+function markReadBy(msg: PeerMessage, agent: AgentId, at: string): void {
+  msg.readBy = { ...msg.readBy, [agent]: at };
+  const addressees: AgentId[] =
+    msg.to === 'both'
+      ? (['claude', 'gemini'] as const).filter((id) => id !== msg.from)
+      : [msg.to];
+  if (addressees.every((id) => msg.readBy?.[id])) msg.readAt = at;
+}
+
 export class SessionStateStore {
   readonly sessionId: string;
   readonly workspaceRoot: string;
@@ -60,7 +79,8 @@ export class SessionStateStore {
   private relay: RelayState;
   private messages: PeerMessage[] = [];
   private board: BoardItem[] = [];
-  private cachedRadar?: { atMs: number; snapshot: GitRadarSnapshot };
+  private gitScan: GitScan = emptyGitScan('git not scanned yet');
+  private scanInFlight?: Promise<void>;
 
   constructor(options: SessionStoreOptions) {
     this.sessionId = options.sessionId;
@@ -125,17 +145,28 @@ export class SessionStateStore {
     return structuredClone(this.board);
   }
 
-  getRadar(force = false): GitRadarSnapshot {
-    const now = Date.now();
-    if (!force && this.cachedRadar && now - this.cachedRadar.atMs < 1500) {
-      return structuredClone(this.cachedRadar.snapshot);
-    }
-    const snapshot = scanGitRadar(this.workspaceRoot, this.agents);
-    this.cachedRadar = { atMs: now, snapshot };
-    return structuredClone(snapshot);
+  /** Latest completed git scan combined with the current claims. Never runs git. */
+  getRadar(): GitRadarSnapshot {
+    return buildRadarSnapshot(this.gitScan, this.agents);
   }
 
-  getSnapshot(opts?: { refreshRadar?: boolean }): SessionSnapshot {
+  /** Rescan git in the background; concurrent callers share one scan. */
+  refreshRadar(): Promise<void> {
+    this.scanInFlight ??= scanGitAsync(this.workspaceRoot)
+      .then((scan) => {
+        // On a timeout keep the last known files, but say that they are stale.
+        this.gitScan =
+          scan.error && this.gitScan.isGitRepo
+            ? { ...this.gitScan, error: scan.error }
+            : scan;
+      })
+      .finally(() => {
+        this.scanInFlight = undefined;
+      });
+    return this.scanInFlight;
+  }
+
+  getSnapshot(): SessionSnapshot {
     return {
       sessionId: this.sessionId,
       workspaceRoot: this.workspaceRoot,
@@ -147,7 +178,7 @@ export class SessionStateStore {
       relay: structuredClone(this.relay),
       recentMessages: structuredClone(this.messages.slice(-100)),
       board: structuredClone(this.board),
-      radar: this.getRadar(opts?.refreshRadar ?? false),
+      radar: this.getRadar(),
     };
   }
 
@@ -155,9 +186,12 @@ export class SessionStateStore {
     agent: AgentId,
     status: AgentRunStatus,
     lastSummary?: string,
+    statusReason?: string,
   ): AgentState {
     const current = this.agents[agent];
     current.status = status;
+    if (statusReason) current.statusReason = statusReason;
+    else delete current.statusReason;
     current.updatedAt = new Date().toISOString();
     if (lastSummary !== undefined) {
       current.lastSummary = lastSummary;
@@ -174,7 +208,7 @@ export class SessionStateStore {
     const normalized = [
       ...new Set(
         files
-          .map((f) => normalizeClaimPattern(f))
+          .map((f) => this.toWorkspacePath(f))
           .filter((f) => f.length > 0),
       ),
     ];
@@ -189,12 +223,20 @@ export class SessionStateStore {
       this.agents[otherId].claimedFiles,
     );
 
-    this.cachedRadar = undefined;
     this.persistSessionFile();
     return {
       agent: structuredClone(current),
       conflicts,
     };
+  }
+
+  private toWorkspacePath(claim: string): string {
+    const trimmed = claim.trim();
+    return normalizeClaimPattern(
+      path.isAbsolute(trimmed)
+        ? path.relative(this.workspaceRoot, trimmed) || '.'
+        : trimmed,
+    );
   }
 
   updateRelayConfig(patch: {
@@ -279,17 +321,6 @@ export class SessionStateStore {
     return structuredClone(msg);
   }
 
-  updateMessage(
-    messageId: string,
-    mutator: (msg: PeerMessage) => void,
-  ): PeerMessage | null {
-    const found = this.messages.find((m) => m.id === messageId);
-    if (!found) return null;
-    mutator(found);
-    this.rewriteMessagesJsonl();
-    return structuredClone(found);
-  }
-
   appendUserMessage(input: {
     target: DispatchTarget;
     text: string;
@@ -361,10 +392,11 @@ export class SessionStateStore {
       const addressed = msg.to === input.agent || msg.to === 'both';
       if (!addressed) continue;
       if (msg.from === input.agent) continue;
-      if (input.unreadOnly && msg.readAt) continue;
+      const unread = isUnreadBy(msg, input.agent);
+      if (input.unreadOnly && !unread) continue;
 
-      if (input.markRead !== false && !msg.readAt) {
-        msg.readAt = now;
+      if (input.markRead !== false && unread) {
+        markReadBy(msg, input.agent, now);
         mutated = true;
       }
       matched.push(structuredClone(msg));
@@ -376,7 +408,7 @@ export class SessionStateStore {
     return matched;
   }
 
-  claimUnreadPeerMessagesForStop(input: {
+  findUndeliveredPeerMessages(input: {
     agent: AgentId;
     filter?: (msg: PeerMessage) => boolean;
   }): {
@@ -389,7 +421,7 @@ export class SessionStateStore {
         (msg.from === 'claude' || msg.from === 'gemini') &&
         msg.from !== input.agent;
       const addressed = msg.to === input.agent || msg.to === 'both';
-      return fromPeer && addressed && !msg.readAt && !msg.wakeDispatched;
+      return fromPeer && addressed && isUnreadBy(msg, input.agent) && !msg.wakeDispatched;
     });
 
     const eligible = input.filter
@@ -403,14 +435,32 @@ export class SessionStateStore {
     };
   }
 
-  markMessagesDeliveredOnStop(messages: PeerMessage[], hop: number): PeerMessage[] {
+  setWakeDispatched(ids: string[], dispatched: boolean, hop: number): void {
+    const wanted = new Set(ids);
+    for (const msg of this.messages) {
+      if (!wanted.has(msg.id)) continue;
+      msg.wakeDispatched = dispatched;
+      msg.hop = hop;
+    }
+    this.rewriteMessagesJsonl();
+  }
+
+  getMessage(id: string): PeerMessage | undefined {
+    return structuredClone(this.messages.find((m) => m.id === id));
+  }
+
+  markMessagesDeliveredOnStop(
+    agent: AgentId,
+    messages: PeerMessage[],
+    hop: number,
+  ): PeerMessage[] {
     const now = new Date().toISOString();
     const ids = new Set(messages.map((m) => m.id));
     const updated: PeerMessage[] = [];
     for (const msg of this.messages) {
       if (ids.has(msg.id)) {
         msg.wakeDispatched = true;
-        msg.readAt = now;
+        markReadBy(msg, agent, now);
         msg.hop = hop;
         updated.push(structuredClone(msg));
       }
@@ -424,13 +474,13 @@ export class SessionStateStore {
   upsertBoardItem(input: {
     id?: string;
     author: AgentId | 'user' | 'system';
-    kind: BoardItemKind;
-    title: string;
-    detail: string;
+    kind?: BoardItemKind;
+    title?: string;
+    detail?: string;
     status?: BoardItemStatus;
     files?: string[];
     owner?: AgentId | 'both';
-  }): BoardItem {
+  }): BoardItem | null {
     const now = new Date().toISOString();
     if (input.id) {
       const existing = this.board.find((item) => item.id === input.id);
@@ -447,14 +497,16 @@ export class SessionStateStore {
       }
     }
 
+    if (!input.title) return null;
+
     const item: BoardItem = {
       id: input.id || `brd_${crypto.randomUUID().slice(0, 8)}`,
       ts: now,
       updatedAt: now,
       author: input.author,
-      kind: input.kind,
+      kind: input.kind ?? 'task',
       title: input.title,
-      detail: input.detail,
+      detail: input.detail ?? '',
       status: input.status ?? 'open',
       ...(input.files && input.files.length > 0 ? { files: [...input.files] } : {}),
       ...(input.owner ? { owner: input.owner } : {}),

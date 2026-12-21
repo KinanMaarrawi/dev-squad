@@ -7,18 +7,28 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
-  verify-and-release:
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install tmux
+      - name: Install tmux (Linux)
+        if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y tmux
+
+      - name: Install tmux (macOS)
+        if: runner.os == 'macOS'
+        run: brew install tmux
 
       - name: Setup Node.js 22
         uses: actions/setup-node@v4
@@ -35,11 +45,33 @@ jobs:
       - name: Run unit & isolated tmux E2E tests
         run: npm test
 
-      - name: Build release tarball & SHA-256 checksums
+      - name: Verify release tarball & SHA-256 packaging
+        run: npm run release:pack
+
+  release:
+    needs: verify
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install devDependencies
+        run: npm ci
+
+      - name: Build & pack release tarball + SHA-256 checksums
         run: npm run release:pack
 
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true

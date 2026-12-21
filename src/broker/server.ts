@@ -6,19 +6,24 @@ import {
   type AgentRunStatus,
   type BoardItemKind,
   type BoardItemStatus,
+  type DispatchResult,
   type DispatchTarget,
+  type PaneProbe,
   type PeerMessageKind,
   type SessionSnapshot,
   type SquadLineup,
   type WakeHandler,
+  type WakeResult,
 } from '../shared/protocol.js';
-import { RelayEngine } from './relay.js';
+import { PromptDispatcher } from './dispatcher.js';
+import { type PollStopResult, RelayEngine } from './relay.js';
 import { SessionStateStore } from './state.js';
+import { WebAuth } from './web-auth.js';
 
 export type UserDispatchHandler = (req: {
   target: DispatchTarget;
   text: string;
-}) => Promise<void>;
+}) => Promise<DispatchResult>;
 
 export type PlaybookTriggerHandler = (req: {
   playbook: 'split' | 'duel' | 'review' | 'baton';
@@ -36,7 +41,11 @@ export interface BrokerServerOptions {
   relayEnabled?: boolean;
   conserveClaude?: boolean;
   onWakeAgent?: WakeHandler;
+  /** Pastes text into one agent's pane. The broker decides when it is safe to call. */
   onUserDispatch?: UserDispatchHandler;
+  /** Reads what an agent's pane shows; enables the dialog guard and the status watchdog. */
+  onProbeAgent?: (agent: AgentId) => Promise<PaneProbe>;
+  probeIntervalMs?: number;
   onPlaybookTrigger?: PlaybookTriggerHandler;
   renderWebUi?: WebUiRenderer;
   enableWebPort?: number | boolean; // true or 0 => ephemeral localhost port; number => fixed localhost port
@@ -49,6 +58,10 @@ export interface RunningBroker {
   store: SessionStateStore;
   getSnapshot(): SessionSnapshot;
   broadcastSnapshot(refreshRadar?: boolean): void;
+  /** Delivers a user prompt, or queues it while the agent is busy or showing a dialog. */
+  dispatchPrompt(target: DispatchTarget, text: string): Promise<WakeResult>;
+  /** A single-use dashboard sign-in link, or undefined when the web port is off. */
+  createWebLoginUrl(): string | undefined;
   close(): Promise<void>;
 }
 
@@ -58,6 +71,8 @@ const VALID_STATUSES = new Set<AgentRunStatus>([
   'starting',
   'idle',
   'busy',
+  'waiting',
+  'limited',
   'offline',
 ]);
 const VALID_PEER_KINDS = new Set<PeerMessageKind>([
@@ -81,6 +96,44 @@ const VALID_BOARD_STATUSES = new Set<BoardItemStatus>([
   'blocked',
 ]);
 
+/** Thrown by brokerRequest when the broker answered with an error status. */
+export class BrokerHttpError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+  ) {
+    super(message);
+    this.name = 'BrokerHttpError';
+  }
+}
+
+class BadRequestError extends Error {}
+
+/**
+ * Checked before the login: the Host check defeats DNS rebinding; Origin and Content-Type stop
+ * other sites from posting prompts through a signed-in browser.
+ */
+function rejectUntrustedWebRequest(
+  req: http.IncomingMessage,
+): { status: number; error: string } | null {
+  const port = req.socket.localPort;
+  const host = req.headers.host?.toLowerCase();
+  if (host !== `127.0.0.1:${port}` && host !== `localhost:${port}`) {
+    return { status: 403, error: 'Host not allowed' };
+  }
+  const { origin } = req.headers;
+  if (origin !== undefined && origin !== `http://${host}`) {
+    return { status: 403, error: 'Origin not allowed' };
+  }
+  if (req.method === 'POST') {
+    const type = req.headers['content-type']?.split(';')[0]?.trim().toLowerCase();
+    if (type !== 'application/json') {
+      return { status: 415, error: 'Content-Type must be application/json' };
+    }
+  }
+  return null;
+}
+
 async function readJsonBody(req: http.IncomingMessage): Promise<Record<string, unknown>> {
   const chunks: Buffer[] = [];
   let total = 0;
@@ -88,16 +141,21 @@ async function readJsonBody(req: http.IncomingMessage): Promise<Record<string, u
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     total += buf.length;
     if (total > 2 * 1024 * 1024) {
-      throw new Error('Request body exceeds 2MB limit');
+      throw new BadRequestError('Request body exceeds 2MB limit');
     }
     chunks.push(buf);
   }
   if (chunks.length === 0) return {};
   const text = Buffer.concat(chunks).toString('utf8').trim();
   if (!text) return {};
-  const parsed = JSON.parse(text) as unknown;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new BadRequestError('Request body is not valid JSON');
+  }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    throw new Error('Expected JSON object body');
+    throw new BadRequestError('Expected JSON object body');
   }
   return parsed as Record<string, unknown>;
 }
@@ -136,12 +194,14 @@ export async function startBrokerServer(
     conserveClaude: options.conserveClaude,
   });
 
-  const relayEngine = new RelayEngine(store, options.onWakeAgent);
   const sseClients = new Set<http.ServerResponse>();
 
   const broadcastSnapshot = (refreshRadar = false): void => {
     if (sseClients.size === 0) return;
-    const payload = JSON.stringify(store.getSnapshot({ refreshRadar }));
+    if (refreshRadar) {
+      void store.refreshRadar().then(() => broadcastSnapshot());
+    }
+    const payload = JSON.stringify(getSnapshot());
     const frame = `event: snapshot\ndata: ${payload}\n\n`;
     for (const client of sseClients) {
       try {
@@ -151,6 +211,27 @@ export async function startBrokerServer(
       }
     }
   };
+
+  const { onUserDispatch } = options;
+  const dispatcher = new PromptDispatcher({
+    store,
+    paste: onUserDispatch && ((agent, text) => onUserDispatch({ target: agent, text })),
+    wake: options.onWakeAgent,
+    probe: options.onProbeAgent,
+    onChange: () => broadcastSnapshot(),
+  });
+  const relayEngine = new RelayEngine(
+    store,
+    options.onWakeAgent && ((req) => dispatcher.wake(req)),
+    (agent) => dispatcher.scheduleFlush(agent),
+  );
+  dispatcher.relay = relayEngine;
+  let webAuth: WebAuth | undefined;
+
+  const getSnapshot = (): SessionSnapshot => ({
+    ...store.getSnapshot(),
+    queuedPrompts: dispatcher.list(),
+  });
 
   const keepAliveTimer = setInterval(() => {
     for (const client of sseClients) {
@@ -166,19 +247,50 @@ export async function startBrokerServer(
   const requestHandler = async (
     req: http.IncomingMessage,
     res: http.ServerResponse,
+    fromWeb = false,
   ): Promise<void> => {
     const method = req.method || 'GET';
-    const parsedUrl = new URL(req.url || '/', 'http://localhost');
-    const pathname = parsedUrl.pathname;
+    const target = req.url || '/';
 
     try {
+      if (!URL.canParse(target, 'http://localhost')) {
+        throw new BadRequestError('Malformed request URL');
+      }
+      const parsedUrl = new URL(target, 'http://localhost');
+      const pathname = parsedUrl.pathname;
+
+      if (fromWeb && method === 'GET' && pathname === '/login') {
+        webAuth?.handleLogin(parsedUrl.searchParams.get('ticket'), res);
+        return;
+      }
+      if (fromWeb && !webAuth?.isSignedIn(req)) {
+        if (method === 'GET' && (pathname === '/' || pathname === '/ui')) {
+          webAuth?.sendSignedOut(res);
+        } else {
+          sendJson(res, 401, { error: 'Signed out. Type /web in the cockpit for a new link.' });
+        }
+        return;
+      }
+
+      if (!fromWeb && method === 'GET' && pathname === '/web/login-url') {
+        if (!webAuth) {
+          sendJson(res, 404, { error: 'The web dashboard is disabled for this session' });
+          return;
+        }
+        const login = webAuth.createLogin();
+        sendJson(res, 200, { ...login, launcherPath: webAuth.writeLauncher(login.url) });
+        return;
+      }
+
       if (method === 'GET' && (pathname === '/' || pathname === '/ui')) {
+        await store.refreshRadar();
         const html = options.renderWebUi
-          ? options.renderWebUi(store.getSnapshot({ refreshRadar: true }))
+          ? options.renderWebUi(getSnapshot())
           : '<!doctype html><title>dev-squad</title><p>Web Mission Control renderer not attached.</p>';
         res.writeHead(200, {
           'Content-Type': 'text/html; charset=utf-8',
           'Cache-Control': 'no-store',
+          'X-Frame-Options': 'DENY',
         });
         res.end(html);
         return;
@@ -190,13 +302,16 @@ export async function startBrokerServer(
       }
 
       if (method === 'GET' && pathname === '/snapshot') {
-        const refresh = parsedUrl.searchParams.get('radar') === '1';
-        sendJson(res, 200, store.getSnapshot({ refreshRadar: refresh }));
+        if (parsedUrl.searchParams.get('radar') === '1') {
+          await store.refreshRadar();
+        }
+        sendJson(res, 200, getSnapshot());
         return;
       }
 
       if (method === 'GET' && pathname === '/radar') {
-        sendJson(res, 200, { radar: store.getRadar(true) });
+        await store.refreshRadar();
+        sendJson(res, 200, { radar: store.getRadar() });
         return;
       }
 
@@ -212,7 +327,7 @@ export async function startBrokerServer(
           Connection: 'keep-alive',
         });
         res.write(
-          `event: snapshot\ndata: ${JSON.stringify(store.getSnapshot())}\n\n`,
+          `event: snapshot\ndata: ${JSON.stringify(getSnapshot())}\n\n`,
         );
         sseClients.add(res);
         req.on('close', () => {
@@ -254,7 +369,24 @@ export async function startBrokerServer(
           filesChanged,
         });
         broadcastSnapshot();
-        sendJson(res, 200, result);
+        sendJson(res, 200, { ...result, peerStatus: store.getAgent(to).status });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/queue/cancel') {
+        const { id } = await readJsonBody(req);
+        sendJson(res, 200, { cancelled: typeof id === 'string' && dispatcher.cancel(id) });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/queue/send') {
+        const { id } = await readJsonBody(req);
+        const sent = typeof id === 'string' ? await dispatcher.sendNow(id) : null;
+        if (!sent) {
+          sendJson(res, 404, { error: 'That prompt is no longer queued' });
+          return;
+        }
+        sendJson(res, 200, sent);
         return;
       }
 
@@ -276,11 +408,23 @@ export async function startBrokerServer(
         }
 
         const result = store.appendUserMessage({ target, text, resetHops });
-        if (dispatchWake && options.onUserDispatch) {
-          await options.onUserDispatch({ target, text });
+        const delivery =
+          dispatchWake && options.onUserDispatch
+            ? await dispatcher.dispatch(target, text)
+            : undefined;
+        if (resetHops && target !== 'both') {
+          // The other agent gets no prompt, so a fresh hop budget is its cue to resume.
+          await relayEngine.wakeForPending(target === 'claude' ? 'gemini' : 'claude');
         }
         broadcastSnapshot();
-        sendJson(res, 200, result);
+        if (delivery && !delivery.delivered) {
+          sendJson(res, 502, {
+            error: `Prompt not delivered to @${target}: ${delivery.reason ?? 'unknown reason'}`,
+            delivery,
+          });
+          return;
+        }
+        sendJson(res, 200, { ...result, ...(delivery ? { delivery } : {}) });
         return;
       }
 
@@ -332,7 +476,20 @@ export async function startBrokerServer(
           sendJson(res, 400, { error: 'Invalid agent or status' });
           return;
         }
-        const updated = store.setAgentStatus(agent, status, lastSummary);
+        const reason =
+          typeof body.reason === 'string' ? body.reason.slice(0, 200) : undefined;
+        // Late or repeated hooks must not overwrite a newer status.
+        if (
+          Array.isArray(body.onlyIf) &&
+          !body.onlyIf.includes(store.getAgent(agent).status)
+        ) {
+          sendJson(res, 200, { agent: store.getAgent(agent) });
+          return;
+        }
+        relayEngine.noteAgentActivity(agent);
+        const updated = store.setAgentStatus(agent, status, lastSummary, reason);
+        if (body.interrupted === true) relayEngine.hold(agent, 'interrupt');
+        dispatcher.noteReport(agent);
         broadcastSnapshot();
         sendJson(res, 200, { agent: updated });
         return;
@@ -358,7 +515,7 @@ export async function startBrokerServer(
 
       if (method === 'POST' && pathname === '/relay/config') {
         const body = await readJsonBody(req);
-        const relay = store.updateRelayConfig({
+        store.updateRelayConfig({
           enabled: typeof body.enabled === 'boolean' ? body.enabled : undefined,
           maxHops: typeof body.maxHops === 'number' ? body.maxHops : undefined,
           resetHops:
@@ -368,8 +525,14 @@ export async function startBrokerServer(
               ? body.conserveClaude
               : undefined,
         });
+        if (body.wakePending !== false) {
+          await Promise.all([
+            relayEngine.wakeForPending('claude'),
+            relayEngine.wakeForPending('gemini'),
+          ]);
+        }
         broadcastSnapshot();
-        sendJson(res, 200, { relay });
+        sendJson(res, 200, { relay: store.getRelay() });
         return;
       }
 
@@ -380,7 +543,15 @@ export async function startBrokerServer(
           sendJson(res, 400, { error: 'Invalid agent' });
           return;
         }
-        const result = relayEngine.pollStop(agent);
+        let result: PollStopResult = { shouldContinue: false };
+        if (dispatcher.hasQueued(agent)) {
+          // The human's prompt goes first; peer messages follow at the end of that turn.
+          relayEngine.noteAgentActivity(agent);
+          store.setAgentStatus(agent, 'idle');
+        } else {
+          result = relayEngine.pollStop(agent);
+        }
+        dispatcher.noteReport(agent);
         broadcastSnapshot(true);
         sendJson(res, 200, result);
         return;
@@ -389,9 +560,10 @@ export async function startBrokerServer(
       if (method === 'POST' && pathname === '/board') {
         const body = await readJsonBody(req);
         const author = body.author as AgentId | 'user' | 'system';
-        const kind = (body.kind as BoardItemKind) || 'task';
-        const title = typeof body.title === 'string' ? body.title.trim() : '';
-        const detail = typeof body.detail === 'string' ? body.detail : '';
+        const kind = (body.kind as BoardItemKind | undefined) || undefined;
+        const title =
+          typeof body.title === 'string' ? body.title.trim() : undefined;
+        const detail = typeof body.detail === 'string' ? body.detail : undefined;
         const status = body.status as BoardItemStatus | undefined;
         const id = typeof body.id === 'string' ? body.id : undefined;
         const files = Array.isArray(body.files)
@@ -413,7 +585,7 @@ export async function startBrokerServer(
           sendJson(res, 400, { error: 'Invalid author' });
           return;
         }
-        if (!VALID_BOARD_KINDS.has(kind)) {
+        if (kind && !VALID_BOARD_KINDS.has(kind)) {
           sendJson(res, 400, { error: 'Invalid board item kind' });
           return;
         }
@@ -436,6 +608,12 @@ export async function startBrokerServer(
           files,
           owner,
         });
+        if (!item) {
+          sendJson(res, 404, {
+            error: `No board item with id ${id}; a title is required to create one`,
+          });
+          return;
+        }
         broadcastSnapshot();
         sendJson(res, 200, { item, board: store.getBoard() });
         return;
@@ -466,8 +644,12 @@ export async function startBrokerServer(
 
       sendJson(res, 404, { error: `Unknown route: ${method} ${pathname}` });
     } catch (err) {
+      if (res.headersSent) {
+        res.destroy();
+        return;
+      }
       const message = err instanceof Error ? err.message : String(err);
-      sendJson(res, 500, { error: message });
+      sendJson(res, err instanceof BadRequestError ? 400 : 500, { error: message });
     }
   };
 
@@ -495,7 +677,12 @@ export async function startBrokerServer(
     const port =
       typeof options.enableWebPort === 'number' ? options.enableWebPort : 0;
     webServer = http.createServer((req, res) => {
-      void requestHandler(req, res);
+      const rejection = rejectUntrustedWebRequest(req);
+      if (rejection) {
+        sendJson(res, rejection.status, { error: rejection.error });
+        return;
+      }
+      void requestHandler(req, res, true);
     });
     await new Promise<void>((resolve, reject) => {
       webServer!.once('error', reject);
@@ -505,11 +692,15 @@ export async function startBrokerServer(
         if (addr && typeof addr === 'object') {
           webUrl = `http://127.0.0.1:${addr.port}`;
           store.setWebUrl(webUrl);
+          webAuth = new WebAuth(webUrl, store.sessionDir);
         }
         resolve();
       });
     });
   }
+
+  void store.refreshRadar().then(() => broadcastSnapshot());
+  dispatcher.startWatchdog(options.probeIntervalMs ?? 2_000);
 
   let closed = false;
 
@@ -518,12 +709,16 @@ export async function startBrokerServer(
     sessionDir: store.sessionDir,
     webUrl,
     store,
-    getSnapshot: () => store.getSnapshot(),
+    getSnapshot,
     broadcastSnapshot,
+    dispatchPrompt: (target, text) => dispatcher.dispatch(target, text),
+    createWebLoginUrl: () => webAuth?.createLogin().url,
     async close(): Promise<void> {
       if (closed) return;
       closed = true;
       clearInterval(keepAliveTimer);
+      dispatcher.dispose();
+      relayEngine.dispose();
       for (const client of sseClients) {
         try {
           client.end();
@@ -588,7 +783,7 @@ export async function brokerRequest<T = unknown>(
                 typeof (parsed as { error?: unknown }).error === 'string'
                   ? (parsed as { error: string }).error
                   : `Broker HTTP ${status}`;
-              reject(new Error(errMsg));
+              reject(new BrokerHttpError(errMsg, status));
               return;
             }
             resolve(parsed as T);

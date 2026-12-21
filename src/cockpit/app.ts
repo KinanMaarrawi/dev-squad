@@ -1,22 +1,583 @@
 import http from 'node:http';
 import readline from 'node:readline';
 import { brokerRequest } from '../broker/server.js';
+import { completeCommand } from '../shared/commands.js';
 import type {
   AgentId,
+  DispatchResult,
   DispatchTarget,
   SessionSnapshot,
 } from '../shared/protocol.js';
 import { handleCockpitInput } from './commands.js';
-import { renderCockpitFrame } from './render.js';
+import {
+  renderCockpitFrame,
+  type CockpitReaderState,
+} from './render.js';
 
 export interface CockpitAppOptions {
   socketPath: string;
-  dispatchPrompt: (target: DispatchTarget, text: string) => Promise<void>;
+  dispatchPrompt: (target: DispatchTarget, text: string) => Promise<DispatchResult>;
   focusPane?: (target: AgentId | 'cockpit') => boolean;
   onQuit: () => Promise<void> | void;
 }
 
 const TARGET_CYCLE: DispatchTarget[] = ['both', 'claude', 'gemini'];
+
+function cpArray(s: string): string[] {
+  return Array.from(s);
+}
+
+/**
+ * Deletes one word backward from `cursorIndex` (in code points), stopping cleanly at spaces and
+ * path/punctuation boundaries (`/`, `.`, `-`, `:`) like modern code editors.
+ */
+export function deleteWordBackward(
+  buffer: string,
+  cursorIndex: number,
+): { buffer: string; cursorIndex: number } {
+  const chars = cpArray(buffer);
+  const pos = Math.max(0, Math.min(cursorIndex, chars.length));
+  if (pos === 0) return { buffer, cursorIndex: 0 };
+
+  let i = pos;
+  while (i > 0 && /\s/.test(chars[i - 1]!)) i--;
+  if (i > 0) {
+    const isWord = /[\p{L}\p{N}_]/u.test(chars[i - 1]!);
+    while (
+      i > 0 &&
+      !/\s/.test(chars[i - 1]!) &&
+      /[\p{L}\p{N}_]/u.test(chars[i - 1]!) === isWord
+    ) {
+      i--;
+    }
+  }
+
+  return {
+    buffer: [...chars.slice(0, i), ...chars.slice(pos)].join(''),
+    cursorIndex: i,
+  };
+}
+
+export function deleteWordForward(
+  buffer: string,
+  cursorIndex: number,
+): { buffer: string; cursorIndex: number } {
+  const chars = cpArray(buffer);
+  const pos = Math.max(0, Math.min(cursorIndex, chars.length));
+  if (pos >= chars.length) return { buffer, cursorIndex: chars.length };
+
+  let i = pos;
+  while (i < chars.length && /\s/.test(chars[i]!)) i++;
+  if (i < chars.length) {
+    const isWord = /[\p{L}\p{N}_]/u.test(chars[i]!);
+    while (
+      i < chars.length &&
+      !/\s/.test(chars[i]!) &&
+      /[\p{L}\p{N}_]/u.test(chars[i]!) === isWord
+    ) {
+      i++;
+    }
+  }
+
+  return {
+    buffer: [...chars.slice(0, pos), ...chars.slice(i)].join(''),
+    cursorIndex: pos,
+  };
+}
+
+export function moveWordBackward(buffer: string, cursorIndex: number): number {
+  return deleteWordBackward(buffer, cursorIndex).cursorIndex;
+}
+
+export function moveWordForward(buffer: string, cursorIndex: number): number {
+  const chars = cpArray(buffer);
+  const pos = Math.max(0, Math.min(cursorIndex, chars.length));
+  let i = pos;
+  while (i < chars.length && /\s/.test(chars[i]!)) i++;
+  if (i < chars.length) {
+    const isWord = /[\p{L}\p{N}_]/u.test(chars[i]!);
+    while (
+      i < chars.length &&
+      !/\s/.test(chars[i]!) &&
+      /[\p{L}\p{N}_]/u.test(chars[i]!) === isWord
+    ) {
+      i++;
+    }
+  }
+  return i;
+}
+
+// All terminal sequences emitted for Ctrl+Backspace / Alt+Backspace across VTE, Kitty, WezTerm, Ghostty, xterm, iTerm2 & tmux
+const BACKWARD_WORD_CSI = new Set([
+  '\x1b[127;5u',
+  '\x1b[8;5u',
+  '\x1b[127;3u',
+  '\x1b[8;3u',
+  '\x1b[27;5;127~',
+  '\x1b[27;5;8~',
+  '\x1b[27;3;127~',
+  '\x1b[27;3;8~',
+]);
+
+const SINGLE_BACKSPACE_CSI = new Set(['\x1b[127;1u', '\x1b[8;1u', '\x1b[27;1;127~']);
+const FORWARD_WORD_CSI = new Set(['\x1b[3;5~', '\x1b[3;3~']);
+const WORD_LEFT_CSI = new Set(['\x1b[1;5D', '\x1b[5D', '\x1b[1;3D', '\x1b[3D']);
+const WORD_RIGHT_CSI = new Set(['\x1b[1;5C', '\x1b[5C', '\x1b[1;3C', '\x1b[3C']);
+
+export interface CockpitEditorState {
+  target: DispatchTarget;
+  inputBuffer: string;
+  cursorIndex: number;
+  scrollOffset: number;
+  statusFlash: string;
+  reader?: CockpitReaderState;
+  history: string[];
+  historyCursor: number;
+  inBracketedPaste: boolean;
+  pasteAccumulator: string;
+  tabPrefix: string;
+  tabCycleIndex: number;
+}
+
+export function createInitialEditorState(hasWeb: boolean): CockpitEditorState {
+  return {
+    target: 'both',
+    inputBuffer: '',
+    cursorIndex: 0,
+    scrollOffset: 0,
+    statusFlash: hasWeb
+      ? 'Squad ready · Type /web for a dashboard sign-in link · /help for commands'
+      : 'Squad ready · Tab completes /commands or cycles target · /help',
+    history: [],
+    historyCursor: 0,
+    inBracketedPaste: false,
+    pasteAccumulator: '',
+    tabPrefix: '',
+    tabCycleIndex: 0,
+  };
+}
+
+export function applyRawKeystrokeChunk(
+  ed: CockpitEditorState,
+  data: string,
+  callbacks: {
+    onSubmit: (line: string) => void;
+    onQuit: () => void;
+    pageRows?: number;
+  },
+): { needsPaint: boolean; quitting: boolean } {
+  const pageStep = Math.max(4, (callbacks.pageRows ?? 14) - 5);
+  let idx = 0;
+  let needsPaint = false;
+  let sawCr = false;
+
+  const resetTabCompletion = (): void => {
+    ed.tabPrefix = '';
+    ed.tabCycleIndex = 0;
+  };
+
+  const insertAtCursor = (text: string): void => {
+    if (!text) return;
+    const chars = cpArray(ed.inputBuffer);
+    const ins = cpArray(text);
+    const pos = Math.max(0, Math.min(ed.cursorIndex, chars.length));
+    ed.inputBuffer = [
+      ...chars.slice(0, pos),
+      ...ins,
+      ...chars.slice(pos),
+    ].join('');
+    ed.cursorIndex = pos + ins.length;
+    resetTabCompletion();
+  };
+
+  while (idx < data.length) {
+    // Full-pane Scrollable Reader Modal keybindings (Esc / q closes; arrows / PgUp / PgDn scroll)
+    if (ed.reader && !ed.inBracketedPaste) {
+      if (data[idx] === '\x1b') {
+        if (data[idx + 1] === '[') {
+          let seqEnd = idx + 2;
+          while (
+            seqEnd < data.length &&
+            data.charCodeAt(seqEnd) >= 0x20 &&
+            data.charCodeAt(seqEnd) <= 0x3f
+          ) {
+            seqEnd++;
+          }
+          const seq =
+            seqEnd < data.length ? data.slice(idx, seqEnd + 1) : data.slice(idx);
+          idx = seqEnd < data.length ? seqEnd + 1 : data.length;
+
+          if (seq === '\x1b[A' || seq.startsWith('\x1b[<64;')) {
+            ed.reader.scrollTop = Math.max(0, ed.reader.scrollTop - 1);
+            needsPaint = true;
+          } else if (seq === '\x1b[B' || seq.startsWith('\x1b[<65;')) {
+            ed.reader.scrollTop += 1;
+            needsPaint = true;
+          } else if (seq === '\x1b[5~') {
+            ed.reader.scrollTop = Math.max(0, ed.reader.scrollTop - pageStep);
+            needsPaint = true;
+          } else if (seq === '\x1b[6~') {
+            ed.reader.scrollTop += pageStep;
+            needsPaint = true;
+          } else if (seq === '\x1b[H' || seq === '\x1b[1~') {
+            ed.reader.scrollTop = 0;
+            needsPaint = true;
+          } else if (seq === '\x1b[F' || seq === '\x1b[4~') {
+            ed.reader.scrollTop = 999_999;
+            needsPaint = true;
+          } else if (seq === '\x1b[27u' || seq === '\x1b[27;1;27~') {
+            ed.reader = undefined;
+            needsPaint = true;
+          }
+          continue;
+        }
+        // Standalone Esc closes the Reader
+        ed.reader = undefined;
+        needsPaint = true;
+        idx++;
+        continue;
+      }
+
+      const rch = data[idx]!;
+      if (rch === 'q' || rch === 'Q' || rch === '\x03') {
+        ed.reader = undefined;
+        needsPaint = true;
+      } else if (rch === 'j' || rch === '\r' || rch === '\n') {
+        ed.reader.scrollTop += 1;
+        needsPaint = true;
+      } else if (rch === 'k') {
+        ed.reader.scrollTop = Math.max(0, ed.reader.scrollTop - 1);
+        needsPaint = true;
+      } else if (rch === ' ') {
+        ed.reader.scrollTop += pageStep;
+        needsPaint = true;
+      } else if (rch === 'g') {
+        ed.reader.scrollTop = 0;
+        needsPaint = true;
+      } else if (rch === 'G') {
+        ed.reader.scrollTop = 999_999;
+        needsPaint = true;
+      }
+      idx++;
+      continue;
+    }
+
+    // Bracketed paste mode
+    if (ed.inBracketedPaste) {
+      const endMarker = data.indexOf('\x1b[201~', idx);
+      if (endMarker === -1) {
+        ed.pasteAccumulator += data.slice(idx);
+        break;
+      }
+      ed.pasteAccumulator += data.slice(idx, endMarker);
+      // eslint-disable-next-line no-control-regex
+      const cleaned = ed.pasteAccumulator
+        .replace(/[\r\n\t]+/g, ' ')
+        .replace(/[\x00-\x1f\x7f-\x9f]/g, '');
+      insertAtCursor(cleaned);
+      ed.pasteAccumulator = '';
+      ed.inBracketedPaste = false;
+      needsPaint = true;
+      idx = endMarker + '\x1b[201~'.length;
+      continue;
+    }
+
+    if (data.startsWith('\x1b[200~', idx)) {
+      ed.inBracketedPaste = true;
+      ed.pasteAccumulator = '';
+      idx += '\x1b[200~'.length;
+      continue;
+    }
+
+    // Escape sequences (CSI / SS3 / Meta+key)
+    if (data[idx] === '\x1b') {
+      const next = data[idx + 1];
+
+      // Alt+Backspace / Meta+Backspace (\x1b\x7f or \x1b\x08) -> delete previous word
+      if (next === '\x7f' || next === '\x08') {
+        const res = deleteWordBackward(ed.inputBuffer, ed.cursorIndex);
+        ed.inputBuffer = res.buffer;
+        ed.cursorIndex = res.cursorIndex;
+        resetTabCompletion();
+        needsPaint = true;
+        idx += 2;
+        continue;
+      }
+
+      // Alt+B / Alt+F / Alt+D (readline word movement & forward word delete)
+      if (next === 'b' || next === 'B') {
+        ed.cursorIndex = moveWordBackward(ed.inputBuffer, ed.cursorIndex);
+        needsPaint = true;
+        idx += 2;
+        continue;
+      }
+      if (next === 'f' || next === 'F') {
+        ed.cursorIndex = moveWordForward(ed.inputBuffer, ed.cursorIndex);
+        needsPaint = true;
+        idx += 2;
+        continue;
+      }
+      if (next === 'd' || next === 'D') {
+        const res = deleteWordForward(ed.inputBuffer, ed.cursorIndex);
+        ed.inputBuffer = res.buffer;
+        ed.cursorIndex = res.cursorIndex;
+        resetTabCompletion();
+        needsPaint = true;
+        idx += 2;
+        continue;
+      }
+
+      // SS3 sequences (\x1bOd / \x1bOc for Ctrl+Left / Ctrl+Right in rxvt/tmux)
+      if (next === 'O') {
+        const ss3 = data.slice(idx, idx + 3);
+        if (ss3 === '\x1bOd') {
+          ed.cursorIndex = moveWordBackward(ed.inputBuffer, ed.cursorIndex);
+          needsPaint = true;
+        } else if (ss3 === '\x1bOc') {
+          ed.cursorIndex = moveWordForward(ed.inputBuffer, ed.cursorIndex);
+          needsPaint = true;
+        }
+        idx += 3;
+        continue;
+      }
+
+      if (next === '[') {
+        let seqEnd = idx + 2;
+        while (
+          seqEnd < data.length &&
+          data.charCodeAt(seqEnd) >= 0x20 &&
+          data.charCodeAt(seqEnd) <= 0x3f
+        ) {
+          seqEnd++;
+        }
+        const seq =
+          seqEnd < data.length ? data.slice(idx, seqEnd + 1) : data.slice(idx);
+        idx = seqEnd < data.length ? seqEnd + 1 : data.length;
+
+        const chars = cpArray(ed.inputBuffer);
+        if (BACKWARD_WORD_CSI.has(seq)) {
+          const res = deleteWordBackward(ed.inputBuffer, ed.cursorIndex);
+          ed.inputBuffer = res.buffer;
+          ed.cursorIndex = res.cursorIndex;
+          resetTabCompletion();
+          needsPaint = true;
+        } else if (SINGLE_BACKSPACE_CSI.has(seq)) {
+          if (ed.cursorIndex > 0) {
+            chars.splice(ed.cursorIndex - 1, 1);
+            ed.inputBuffer = chars.join('');
+            ed.cursorIndex--;
+            resetTabCompletion();
+            needsPaint = true;
+          }
+        } else if (FORWARD_WORD_CSI.has(seq)) {
+          const res = deleteWordForward(ed.inputBuffer, ed.cursorIndex);
+          ed.inputBuffer = res.buffer;
+          ed.cursorIndex = res.cursorIndex;
+          resetTabCompletion();
+          needsPaint = true;
+        } else if (WORD_LEFT_CSI.has(seq)) {
+          ed.cursorIndex = moveWordBackward(ed.inputBuffer, ed.cursorIndex);
+          needsPaint = true;
+        } else if (WORD_RIGHT_CSI.has(seq)) {
+          ed.cursorIndex = moveWordForward(ed.inputBuffer, ed.cursorIndex);
+          needsPaint = true;
+        } else if (seq === '\x1b[D') {
+          ed.cursorIndex = Math.max(0, ed.cursorIndex - 1);
+          needsPaint = true;
+        } else if (seq === '\x1b[C') {
+          ed.cursorIndex = Math.min(chars.length, ed.cursorIndex + 1);
+          needsPaint = true;
+        } else if (seq === '\x1b[H' || seq === '\x1b[1~') {
+          ed.cursorIndex = 0;
+          needsPaint = true;
+        } else if (seq === '\x1b[F' || seq === '\x1b[4~') {
+          ed.cursorIndex = chars.length;
+          needsPaint = true;
+        } else if (seq === '\x1b[3~') {
+          if (ed.cursorIndex < chars.length) {
+            chars.splice(ed.cursorIndex, 1);
+            ed.inputBuffer = chars.join('');
+            resetTabCompletion();
+            needsPaint = true;
+          }
+        } else if (seq === '\x1b[A') {
+          if (ed.history.length > 0) {
+            ed.historyCursor = Math.max(0, ed.historyCursor - 1);
+            ed.inputBuffer = ed.history[ed.historyCursor] ?? '';
+            ed.cursorIndex = cpArray(ed.inputBuffer).length;
+            resetTabCompletion();
+            needsPaint = true;
+          }
+        } else if (seq === '\x1b[B') {
+          if (ed.history.length > 0) {
+            ed.historyCursor = Math.min(ed.history.length, ed.historyCursor + 1);
+            ed.inputBuffer = ed.history[ed.historyCursor] ?? '';
+            ed.cursorIndex = cpArray(ed.inputBuffer).length;
+            resetTabCompletion();
+            needsPaint = true;
+          }
+        } else if (seq === '\x1b[5~' || seq.startsWith('\x1b[<64;')) {
+          ed.scrollOffset += 4;
+          needsPaint = true;
+        } else if (seq === '\x1b[6~' || seq.startsWith('\x1b[<65;')) {
+          ed.scrollOffset = Math.max(0, ed.scrollOffset - 4);
+          needsPaint = true;
+        }
+        continue;
+      }
+
+      // Standalone Esc clears any transient completion state without losing typed text
+      idx += next !== undefined ? 2 : 1;
+      continue;
+    }
+
+    const ch = data[idx]!;
+
+    // Tab: completes /command prefix when typing a leading slash command, else cycles @target
+    if (ch === '\t') {
+      const trimmed = ed.inputBuffer.trimStart();
+      if (trimmed.startsWith('/') && !/\s/.test(trimmed)) {
+        const prefix = ed.tabPrefix || trimmed.slice(1);
+        const matches = completeCommand(prefix, 'cockpit');
+        if (matches.length > 0) {
+          ed.tabPrefix = prefix;
+          const chosen = matches[ed.tabCycleIndex % matches.length]!;
+          ed.tabCycleIndex++;
+          ed.inputBuffer =
+            matches.length === 1 ? `/${chosen.name} ` : `/${chosen.name}`;
+          ed.cursorIndex = cpArray(ed.inputBuffer).length;
+          if (matches.length === 1) {
+            resetTabCompletion();
+          }
+          ed.statusFlash = `/${chosen.name}${chosen.args ? ` ${chosen.args}` : ''} — ${chosen.description}`;
+          needsPaint = true;
+          idx++;
+          continue;
+        }
+      }
+
+      const curIdx = TARGET_CYCLE.indexOf(ed.target);
+      ed.target = TARGET_CYCLE[(curIdx + 1) % TARGET_CYCLE.length]!;
+      ed.statusFlash = `Target → @${ed.target}`;
+      needsPaint = true;
+      idx++;
+      continue;
+    }
+
+    if (ch === '\r' || ch === '\n') {
+      if (ch === '\n' && sawCr) {
+        sawCr = false;
+        idx++;
+        continue;
+      }
+      sawCr = ch === '\r';
+      const toSend = ed.inputBuffer;
+      ed.inputBuffer = '';
+      ed.cursorIndex = 0;
+      resetTabCompletion();
+      needsPaint = true;
+      callbacks.onSubmit(toSend);
+      idx++;
+      continue;
+    }
+    sawCr = false;
+
+    if (ch === '\x03') {
+      if (ed.inputBuffer.length > 0) {
+        ed.inputBuffer = '';
+        ed.cursorIndex = 0;
+        resetTabCompletion();
+        ed.statusFlash = 'Cleared input (press Ctrl+C again or /quit to exit)';
+        needsPaint = true;
+      } else {
+        callbacks.onQuit();
+        return { needsPaint: false, quitting: true };
+      }
+      idx++;
+      continue;
+    }
+
+    if (ch === '\x04') {
+      if (ed.inputBuffer.length === 0) {
+        callbacks.onQuit();
+        return { needsPaint: false, quitting: true };
+      }
+      idx++;
+      continue;
+    }
+
+    // Plain Backspace (\x7f = DEL) -> delete single character backward
+    if (ch === '\x7f') {
+      if (ed.cursorIndex > 0) {
+        const chars = cpArray(ed.inputBuffer);
+        chars.splice(ed.cursorIndex - 1, 1);
+        ed.inputBuffer = chars.join('');
+        ed.cursorIndex--;
+        resetTabCompletion();
+        needsPaint = true;
+      }
+      idx++;
+      continue;
+    }
+
+    // Ctrl+Backspace (\x08 = ^H / BS) and Ctrl+W (\x17) -> delete previous word!
+    if (ch === '\x08' || ch === '\x17') {
+      const res = deleteWordBackward(ed.inputBuffer, ed.cursorIndex);
+      ed.inputBuffer = res.buffer;
+      ed.cursorIndex = res.cursorIndex;
+      resetTabCompletion();
+      needsPaint = true;
+      idx++;
+      continue;
+    }
+
+    // Ctrl+U clears entire line
+    if (ch === '\x15') {
+      ed.inputBuffer = '';
+      ed.cursorIndex = 0;
+      resetTabCompletion();
+      needsPaint = true;
+      idx++;
+      continue;
+    }
+
+    // Ctrl+K deletes from cursor to end of line
+    if (ch === '\x0b') {
+      const chars = cpArray(ed.inputBuffer);
+      if (ed.cursorIndex < chars.length) {
+        ed.inputBuffer = chars.slice(0, ed.cursorIndex).join('');
+        resetTabCompletion();
+        needsPaint = true;
+      }
+      idx++;
+      continue;
+    }
+
+    if (ch === '\x01') {
+      ed.cursorIndex = 0;
+      needsPaint = true;
+      idx++;
+      continue;
+    }
+
+    if (ch === '\x05') {
+      ed.cursorIndex = cpArray(ed.inputBuffer).length;
+      needsPaint = true;
+      idx++;
+      continue;
+    }
+
+    const cp = data.codePointAt(idx)!;
+    const step = cp > 0xffff ? 2 : 1;
+    if (cp >= 0x20 && cp !== 0x7f && !(cp >= 0x80 && cp <= 0x9f)) {
+      insertAtCursor(data.slice(idx, idx + step));
+      needsPaint = true;
+    }
+    idx += step;
+  }
+
+  return { needsPaint, quitting: false };
+}
 
 export async function runCockpitApp(options: CockpitAppOptions): Promise<void> {
   let snapshot = await brokerRequest<SessionSnapshot>(
@@ -24,17 +585,8 @@ export async function runCockpitApp(options: CockpitAppOptions): Promise<void> {
     'GET',
     '/snapshot?radar=1',
   );
-  let target: DispatchTarget = 'both';
-  let inputBuffer = '';
-  let cursorIndex = 0;
-  let scrollOffset = 0;
-  let statusFlash = snapshot.webUrl
-    ? `Flight Deck Web UI ready at ${snapshot.webUrl} · Type /help for playbooks`
-    : 'Squad ready · Tab cycles target · /split /duel /review /baton /conserve';
+  const ed = createInitialEditorState(Boolean(snapshot.webUrl));
   let closed = false;
-
-  const history: string[] = [];
-  let historyCursor = -1;
 
   const isTty = Boolean(process.stdin.isTTY && process.stdout.isTTY);
 
@@ -42,11 +594,12 @@ export async function runCockpitApp(options: CockpitAppOptions): Promise<void> {
     if (!isTty || closed) return;
     const frame = renderCockpitFrame({
       snapshot,
-      target,
-      inputBuffer,
-      cursorIndex,
-      scrollOffset,
-      statusFlash,
+      target: ed.target,
+      inputBuffer: ed.inputBuffer,
+      cursorIndex: ed.cursorIndex,
+      scrollOffset: ed.scrollOffset,
+      statusFlash: ed.statusFlash,
+      reader: ed.reader,
       cols: process.stdout.columns || 120,
       rows: process.stdout.rows || 14,
     });
@@ -137,7 +690,7 @@ export async function runCockpitApp(options: CockpitAppOptions): Promise<void> {
       } catch {
         // ignore
       }
-      process.stdout.write('\x1b[?2004l\x1b[?1049l');
+      process.stdout.write('\x1b[>4;0m\x1b[?2004l\x1b[?1049l');
     }
     await options.onQuit();
     resolveExit();
@@ -146,29 +699,35 @@ export async function runCockpitApp(options: CockpitAppOptions): Promise<void> {
   const submitLine = async (line: string): Promise<void> => {
     const clean = line.trim();
     if (!clean) return;
-    history.push(clean);
-    historyCursor = history.length;
-    scrollOffset = 0;
+    ed.history.push(clean);
+    ed.historyCursor = ed.history.length;
+    ed.scrollOffset = 0;
 
     try {
       const outcome = await handleCockpitInput(clean, {
         socketPath: options.socketPath,
-        currentTarget: target,
+        currentTarget: ed.target,
         setTarget: (next) => {
-          target = next;
+          ed.target = next;
         },
         dispatchPrompt: options.dispatchPrompt,
         focusPane: options.focusPane,
         requestQuit: shutdown,
       });
       if (outcome.flash) {
-        statusFlash = outcome.flash;
+        ed.statusFlash = outcome.flash;
+      }
+      if (outcome.openReader) {
+        ed.reader = {
+          ...outcome.openReader,
+          scrollTop: 0,
+        };
       }
       if (!outcome.quitting) {
         paint();
       }
     } catch (err) {
-      statusFlash = `Error: ${err instanceof Error ? err.message : String(err)}`;
+      ed.statusFlash = `Error: ${err instanceof Error ? err.message : String(err)}`;
       paint();
     }
   };
@@ -188,8 +747,8 @@ export async function runCockpitApp(options: CockpitAppOptions): Promise<void> {
     return exitPromise;
   }
 
-  // Interactive Raw-Mode ANSI TUI
-  process.stdout.write('\x1b[?1049h\x1b[?2004h');
+  // Interactive Raw-Mode ANSI TUI (+ modifyOtherKeys level 1 for unambiguous Ctrl+Backspace / Ctrl+Arrow)
+  process.stdout.write('\x1b[?1049h\x1b[?2004h\x1b[>4;1m');
   process.stdin.setRawMode(true);
   process.stdin.resume();
   process.stdin.setEncoding('utf8');
@@ -198,181 +757,19 @@ export async function runCockpitApp(options: CockpitAppOptions): Promise<void> {
     paint();
   });
 
-  let inBracketedPaste = false;
-  let pasteAccumulator = '';
-
   process.stdin.on('data', (data: string) => {
     if (closed) return;
-
-    // Handle bracketed paste sequences cleanly
-    if (data.includes('\x1b[200~') || inBracketedPaste) {
-      pasteAccumulator += data;
-      inBracketedPaste = true;
-      if (pasteAccumulator.includes('\x1b[201~')) {
-        const cleaned = pasteAccumulator
-          .replace(/\x1b\[200~/g, '')
-          .replace(/\x1b\[201~/g, '')
-          .replace(/[\r\n]+/g, ' ');
-        inputBuffer =
-          inputBuffer.slice(0, cursorIndex) +
-          cleaned +
-          inputBuffer.slice(cursorIndex);
-        cursorIndex += cleaned.length;
-        pasteAccumulator = '';
-        inBracketedPaste = false;
+    const res = applyRawKeystrokeChunk(ed, data, {
+      onSubmit: (toSend) => {
         paint();
-      }
-      return;
-    }
-
-    // Tab cycles @both -> @claude -> @gemini
-    if (data === '\t') {
-      const idx = TARGET_CYCLE.indexOf(target);
-      target = TARGET_CYCLE[(idx + 1) % TARGET_CYCLE.length]!;
-      statusFlash = `Target → @${target}`;
-      paint();
-      return;
-    }
-
-    // Enter submits
-    if (data === '\r' || data === '\n') {
-      const toSend = inputBuffer;
-      inputBuffer = '';
-      cursorIndex = 0;
-      paint();
-      void submitLine(toSend);
-      return;
-    }
-
-    // Ctrl+C clears buffer if typing, otherwise quits cleanly
-    if (data === '\x03') {
-      if (inputBuffer.length > 0) {
-        inputBuffer = '';
-        cursorIndex = 0;
-        statusFlash = 'Cleared input (press Ctrl+C again or /quit to exit)';
-        paint();
-      } else {
+        void submitLine(toSend);
+      },
+      onQuit: () => {
         void shutdown();
-      }
-      return;
-    }
-
-    // Ctrl+D exits when empty
-    if (data === '\x04') {
-      if (inputBuffer.length === 0) {
-        void shutdown();
-      }
-      return;
-    }
-
-    // Backspace
-    if (data === '\x7f' || data === '\b') {
-      if (cursorIndex > 0) {
-        inputBuffer =
-          inputBuffer.slice(0, cursorIndex - 1) +
-          inputBuffer.slice(cursorIndex);
-        cursorIndex--;
-        paint();
-      }
-      return;
-    }
-
-    // Ctrl+U clears line
-    if (data === '\x15') {
-      inputBuffer = '';
-      cursorIndex = 0;
-      paint();
-      return;
-    }
-
-    // Ctrl+A / Home
-    if (data === '\x01' || data === '\x1b[H' || data === '\x1b[1~') {
-      cursorIndex = 0;
-      paint();
-      return;
-    }
-
-    // Ctrl+E / End
-    if (data === '\x05' || data === '\x1b[F' || data === '\x1b[4~') {
-      cursorIndex = inputBuffer.length;
-      paint();
-      return;
-    }
-
-    //Ctrl+W deletes previous word
-    if (data === '\x17') {
-      if (cursorIndex > 0) {
-        const before = inputBuffer.slice(0, cursorIndex);
-        const trimmedBefore = before.replace(/\S+\s*$/, '');
-        inputBuffer = trimmedBefore + inputBuffer.slice(cursorIndex);
-        cursorIndex = trimmedBefore.length;
-        paint();
-      }
-      return;
-    }
-
-    // Arrow keys & PageUp/PageDown
-    if (data === '\x1b[D') {
-      cursorIndex = Math.max(0, cursorIndex - 1);
-      paint();
-      return;
-    }
-    if (data === '\x1b[C') {
-      cursorIndex = Math.min(inputBuffer.length, cursorIndex + 1);
-      paint();
-      return;
-    }
-    if (data === '\x1b[3~') {
-      if (cursorIndex < inputBuffer.length) {
-        inputBuffer =
-          inputBuffer.slice(0, cursorIndex) +
-          inputBuffer.slice(cursorIndex + 1);
-        paint();
-      }
-      return;
-    }
-    if (data === '\x1b[A') {
-      if (history.length > 0) {
-        historyCursor = Math.max(0, historyCursor - 1);
-        inputBuffer = history[historyCursor] ?? '';
-        cursorIndex = inputBuffer.length;
-        paint();
-      }
-      return;
-    }
-    if (data === '\x1b[B') {
-      if (history.length > 0) {
-        historyCursor = Math.min(history.length, historyCursor + 1);
-        inputBuffer = history[historyCursor] ?? '';
-        cursorIndex = inputBuffer.length;
-        paint();
-      }
-      return;
-    }
-    if (data === '\x1b[5~') {
-      scrollOffset += 4;
-      paint();
-      return;
-    }
-    if (data === '\x1b[6~') {
-      scrollOffset = Math.max(0, scrollOffset - 4);
-      paint();
-      return;
-    }
-
-    // Ignore unknown escape sequences
-    if (data.startsWith('\x1b')) {
-      return;
-    }
-
-    // Printable characters
-    const printable = data.replace(/[\r\n\x00-\x1f]/g, '');
-    if (printable.length > 0) {
-      inputBuffer =
-        inputBuffer.slice(0, cursorIndex) +
-        printable +
-        inputBuffer.slice(cursorIndex);
-      cursorIndex += printable.length;
+      },
+      pageRows: process.stdout.rows || 14,
+    });
+    if (res.needsPaint && !res.quitting && !closed) {
       paint();
     }
   });

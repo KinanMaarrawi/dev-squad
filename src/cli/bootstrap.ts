@@ -1,9 +1,11 @@
 import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { brokerRequest, startBrokerServer } from '../broker/server.js';
 import { runCockpitApp } from '../cockpit/app.js';
+import { buildClaudeHookSettings } from '../hooks/claude-settings.js';
 import {
   getBrokerSocketPath,
   getSessionDir,
@@ -14,11 +16,12 @@ import {
   type AgentId,
   type DispatchTarget,
   type SquadLineup,
+  type WakeResult,
   buildDualAgentPrompt,
   getLineupProfiles,
 } from '../shared/protocol.js';
 import { TmuxController, buildTmuxEnv } from '../tmux/controller.js';
-import { injectPromptIntoPane } from '../tmux/injector.js';
+import { injectPromptIntoPane, probePane } from '../tmux/injector.js';
 import { renderMissionControlHtml } from '../web/mission-control.js';
 import { locateBinary } from './doctor.js';
 import {
@@ -45,6 +48,7 @@ export interface LaunchedSessionInfo {
   tmuxSessionName: string;
   socketPath: string;
   webUrl?: string;
+  webLoginUrl?: string;
   lineup: SquadLineup;
 }
 
@@ -64,6 +68,7 @@ function writeClaudeSessionConfigs(opts: {
   lineup: SquadLineup;
   nodeBin: string;
   distRoot: string;
+  claudeVersion?: string;
 }): {
   mcpConfigPath: string;
   settingsPath: string;
@@ -104,40 +109,7 @@ function writeClaudeSessionConfigs(opts: {
   fs.writeFileSync(
     settingsPath,
     `${JSON.stringify(
-      {
-        hooks: {
-          SessionStart: [
-            {
-              hooks: [
-                {
-                  type: 'command',
-                  command: `${hookCmdBase} --event SessionStart`,
-                },
-              ],
-            },
-          ],
-          UserPromptSubmit: [
-            {
-              hooks: [
-                {
-                  type: 'command',
-                  command: `${hookCmdBase} --event UserPromptSubmit`,
-                },
-              ],
-            },
-          ],
-          Stop: [
-            {
-              hooks: [
-                {
-                  type: 'command',
-                  command: `${hookCmdBase} --event Stop`,
-                },
-              ],
-            },
-          ],
-        },
-      },
+      buildClaudeHookSettings(hookCmdBase, opts.claudeVersion),
       null,
       2,
     )}\n`,
@@ -174,6 +146,13 @@ export async function launchSquadSession(
   options: LaunchOptions,
 ): Promise<LaunchedSessionInfo> {
   const workspaceRoot = fs.realpathSync(options.workspaceRoot);
+  const existing = resolveActiveSession({ workspaceRoot });
+  if (existing) {
+    console.error(
+      `\x1b[33m⚠ Note:\x1b[0m session ${existing.sessionId} is already active in this workspace (use \`dev-squad attach\` or \`dev-squad stop\`).`,
+    );
+  }
+
   const shortId = crypto.randomBytes(4).toString('hex');
   const sessionId = `sq-${shortId}`;
   const repoSlug = slugifyRepoName(workspaceRoot);
@@ -184,17 +163,37 @@ export async function launchSquadSession(
   const distRoot = resolveDistRoot();
   const cliEntry = path.join(distRoot, 'cli', 'index.js');
 
-  // Ensure Antigravity plugin is installed when launching real agy panes
+  // Ensure Antigravity plugin is installed and up to date when launching real agy panes
   if (options.lineup === 'claude+agy' || options.lineup === 'twin-agy') {
-    const agyPluginJson = path.join(
-      process.env.HOME || '',
+    const pluginDir = path.join(
+      os.homedir(),
       '.gemini',
       'config',
       'plugins',
       'dev-squad',
-      'plugin.json',
     );
-    if (!fs.existsSync(agyPluginJson) && !options.leftCmdOverride && !options.rightCmdOverride) {
+    const agyPluginJson = path.join(pluginDir, 'plugin.json');
+    const agyMcpJson = path.join(pluginDir, 'mcp_config.json');
+    let needsInstall = !fs.existsSync(agyPluginJson) || !fs.existsSync(agyMcpJson);
+    if (!needsInstall) {
+      try {
+        const mcpRaw = JSON.parse(fs.readFileSync(agyMcpJson, 'utf8')) as {
+          mcpServers?: { 'dev-squad'?: { command?: string; args?: string[] } };
+        };
+        const srv = mcpRaw.mcpServers?.['dev-squad'];
+        if (
+          !srv?.command ||
+          !fs.existsSync(srv.command) ||
+          !srv.args?.[0] ||
+          !fs.existsSync(srv.args[0])
+        ) {
+          needsInstall = true;
+        }
+      } catch {
+        needsInstall = true;
+      }
+    }
+    if (needsInstall && !options.leftCmdOverride && !options.rightCmdOverride) {
       installGlobalDevSquad({ distRoot, nodeBinary: nodeBin });
     }
   }
@@ -247,6 +246,20 @@ export async function launchSquadSession(
       );
     }
 
+    let claudeVersion: string | undefined;
+    try {
+      const verRes = spawnSync(claudeLoc.path, ['--version'], {
+        encoding: 'utf8',
+        timeout: 1500,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      });
+      if (verRes.status === 0 && verRes.stdout) {
+        claudeVersion = verRes.stdout.trim();
+      }
+    } catch {
+      claudeVersion = undefined;
+    }
+
     const claudeCfg = writeClaudeSessionConfigs({
       sessionId,
       socketPath,
@@ -254,6 +267,7 @@ export async function launchSquadSession(
       lineup: options.lineup,
       nodeBin,
       distRoot,
+      claudeVersion,
     });
 
     leftExec = [
@@ -324,16 +338,40 @@ export async function launchSquadSession(
     tmuxSocketName: options.tmuxSocketName,
   });
 
-  // Record pane IDs so _cockpit knows exact pane targets immediately
-  const panesFile = path.join(getSessionDir(sessionId), 'panes.json');
-  fs.mkdirSync(getSessionDir(sessionId), { recursive: true, mode: 0o700 });
-  fs.writeFileSync(panesFile, `${JSON.stringify(panes, null, 2)}\n`, {
-    mode: 0o600,
-  });
+  // Record pane IDs (and isolated tmux socket if used) so _cockpit and `dev-squad stop` know exact targets
+  const sessionDir = getSessionDir(sessionId);
+  const panesFile = path.join(sessionDir, 'panes.json');
+  const startupErrorFile = path.join(sessionDir, 'startup-error.txt');
+  fs.mkdirSync(sessionDir, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(
+    panesFile,
+    `${JSON.stringify(
+      {
+        ...panes,
+        ...(options.tmuxSocketName
+          ? { tmuxSocketName: options.tmuxSocketName }
+          : {}),
+      },
+      null,
+      2,
+    )}\n`,
+    { mode: 0o600 },
+  );
 
-  // Wait up to 3.5s for the embedded Broker inside _cockpit to come online
+  // Wait up to 4s for the embedded Broker inside _cockpit to come online
   let webUrl: string | undefined;
-  for (let i = 0; i < 70; i++) {
+  let brokerReady = false;
+  for (let i = 0; i < 80; i++) {
+    if (fs.existsSync(startupErrorFile)) {
+      const reason = fs.readFileSync(startupErrorFile, 'utf8').trim();
+      tmux.killSession();
+      try {
+        fs.unlinkSync(socketPath);
+      } catch {
+        // ignore
+      }
+      throw new Error(`Failed starting dev-squad broker: ${reason}`);
+    }
     if (resolveActiveSession({ sessionId, socketPath })) {
       try {
         const snap = await brokerRequest<{ webUrl?: string }>(
@@ -343,18 +381,57 @@ export async function launchSquadSession(
           undefined,
           500,
         );
-        webUrl = snap.webUrl;
-        break;
+        if (!options.enableWeb || Boolean(snap.webUrl)) {
+          webUrl = snap.webUrl;
+          brokerReady = true;
+          break;
+        }
       } catch {
-        // retry
+        // retry while socket initializes
       }
     }
     await sleep(50);
   }
 
+  if (!brokerReady) {
+    const fileReason = fs.existsSync(startupErrorFile)
+      ? fs.readFileSync(startupErrorFile, 'utf8').trim()
+      : '';
+    const paneTail = tmux
+      .capturePane(panes.cockpit)
+      .split('\n')
+      .map((l) => l.trim())
+      .filter(Boolean)
+      .slice(-3)
+      .join(' | ');
+    tmux.killSession();
+    try {
+      fs.unlinkSync(socketPath);
+    } catch {
+      // ignore
+    }
+    throw new Error(
+      `Failed starting dev-squad broker: ${
+        fileReason || paneTail || 'timed out waiting for broker socket'
+      }`,
+    );
+  }
+
+  let webLoginUrl: string | undefined;
+  if (webUrl) {
+    const loginResp = await brokerRequest<{
+      url: string;
+      expiresAt: string;
+      launcherPath: string;
+    }>(socketPath, 'GET', '/web/login-url', undefined, 500).catch(() => null);
+    webLoginUrl = loginResp?.url;
+  }
+
   if (options.attach) {
-    if (webUrl) {
-      console.log(`◆ Flight Deck Web Mission Control: ${webUrl}`);
+    if (webLoginUrl) {
+      console.log(
+        `◆ Flight Deck sign-in link (single-use, 5m): ${webLoginUrl}`,
+      );
     }
     tmux.attachInteractive();
   }
@@ -364,6 +441,7 @@ export async function launchSquadSession(
     tmuxSessionName,
     socketPath,
     webUrl,
+    webLoginUrl,
     lineup: options.lineup,
   };
 }
@@ -378,10 +456,15 @@ export async function runEmbeddedCockpitHost(opts: {
   enableWebPort?: number | boolean;
   tmuxSocketName?: string;
 }): Promise<void> {
+  if (!/^[a-zA-Z0-9_-]+$/.test(opts.sessionId)) {
+    throw new Error(`Invalid sessionId "${opts.sessionId}"`);
+  }
+
   const tmux = new TmuxController(opts.tmuxSessionName, opts.tmuxSocketName);
+  const sessionDir = getSessionDir(opts.sessionId);
 
   const readPaneIds = (): { claude: string; gemini: string; cockpit: string } | null => {
-    const panesFile = path.join(getSessionDir(opts.sessionId), 'panes.json');
+    const panesFile = path.join(sessionDir, 'panes.json');
     try {
       return JSON.parse(fs.readFileSync(panesFile, 'utf8')) as {
         claude: string;
@@ -396,56 +479,91 @@ export async function runEmbeddedCockpitHost(opts: {
   const dispatchToPane = async (
     target: DispatchTarget,
     text: string,
-  ): Promise<void> => {
+  ): Promise<WakeResult> => {
     const panes = readPaneIds();
-    if (!panes) return;
+    if (!panes) {
+      return { delivered: false, reason: 'tmux pane map not ready yet' };
+    }
     const targets: AgentId[] =
       target === 'both' ? ['claude', 'gemini'] : [target];
+    const failures: string[] = [];
     for (const agent of targets) {
-      await injectPromptIntoPane({
+      const res = await injectPromptIntoPane({
         paneId: panes[agent],
         text,
         tmuxSocketName: opts.tmuxSocketName,
         bracketed: true,
       });
+      if (!res.delivered) {
+        failures.push(`${agent}: ${res.reason ?? 'pane delivery failed'}`);
+      }
     }
+    if (failures.length > 0) {
+      return { delivered: false, reason: failures.join('; ') };
+    }
+    return { delivered: true };
   };
 
-  const broker = await startBrokerServer({
-    sessionId: opts.sessionId,
-    workspaceRoot: opts.workspaceRoot,
-    tmuxSessionName: opts.tmuxSessionName,
-    lineup: opts.lineup,
-    maxHops: opts.maxHops,
-    conserveClaude: opts.conserveClaude,
-    enableWebPort: opts.enableWebPort,
-    renderWebUi: renderMissionControlHtml,
-    onWakeAgent: async (wakeReq) => {
-      const panes = readPaneIds();
-      if (!panes) {
-        return { delivered: false, reason: 'tmux pane map not ready yet' };
-      }
-      return injectPromptIntoPane({
-        paneId: panes[wakeReq.target],
-        text: wakeReq.prompt,
-        tmuxSocketName: opts.tmuxSocketName,
-        bracketed: true,
+  let broker!: Awaited<ReturnType<typeof startBrokerServer>>;
+  try {
+    broker = await startBrokerServer({
+      sessionId: opts.sessionId,
+      workspaceRoot: opts.workspaceRoot,
+      tmuxSessionName: opts.tmuxSessionName,
+      lineup: opts.lineup,
+      maxHops: opts.maxHops,
+      conserveClaude: opts.conserveClaude,
+      enableWebPort: opts.enableWebPort,
+      renderWebUi: renderMissionControlHtml,
+      onProbeAgent: async (agent) => {
+        const panes = readPaneIds();
+        if (!panes) return { state: 'unknown' };
+        return probePane(panes[agent], opts.tmuxSocketName);
+      },
+      onWakeAgent: async (wakeReq) => {
+        const panes = readPaneIds();
+        if (!panes) {
+          return { delivered: false, reason: 'tmux pane map not ready yet' };
+        }
+        return injectPromptIntoPane({
+          paneId: panes[wakeReq.target],
+          text: wakeReq.prompt,
+          tmuxSocketName: opts.tmuxSocketName,
+          bracketed: true,
+        });
+      },
+      onUserDispatch: async ({ target, text }) => {
+        return dispatchToPane(target, text);
+      },
+      onPlaybookTrigger: async ({ playbook, arg }) => {
+        return executePlaybook(
+          {
+            socketPath: getBrokerSocketPath(opts.sessionId),
+            dispatchToAgent: (target, text) =>
+              broker.dispatchPrompt(target, text),
+          },
+          playbook,
+          arg,
+        );
+      },
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    try {
+      fs.mkdirSync(sessionDir, { recursive: true, mode: 0o700 });
+      fs.writeFileSync(path.join(sessionDir, 'startup-error.txt'), `${msg}\n`, {
+        mode: 0o600,
       });
-    },
-    onUserDispatch: async ({ target, text }) => {
-      await dispatchToPane(target, text);
-    },
-    onPlaybookTrigger: async ({ playbook, arg }) => {
-      return executePlaybook(
-        {
-          socketPath: getBrokerSocketPath(opts.sessionId),
-          dispatchToAgent: dispatchToPane,
-        },
-        playbook,
-        arg,
-      );
-    },
-  });
+    } catch {
+      // ignore secondary write errors
+    }
+    try {
+      fs.unlinkSync(getBrokerSocketPath(opts.sessionId));
+    } catch {
+      // ignore
+    }
+    throw err;
+  }
 
   let shuttingDown = false;
   const cleanShutdown = async (): Promise<void> => {
@@ -464,24 +582,11 @@ export async function runEmbeddedCockpitHost(opts: {
 
   await runCockpitApp({
     socketPath: broker.socketPath,
-    dispatchPrompt: dispatchToPane,
+    dispatchPrompt: (target, text) => broker.dispatchPrompt(target, text),
     focusPane: (paneTarget) => {
       const panes = readPaneIds();
       if (!panes) return false;
-      try {
-        const sockArgs = opts.tmuxSocketName ? ['-L', opts.tmuxSocketName] : [];
-        const paneId = panes[paneTarget];
-        tmux.setPaneTitle(paneId, paneTarget);
-        const controller = new TmuxController(
-          opts.tmuxSessionName,
-          opts.tmuxSocketName,
-        );
-        void sockArgs;
-        // Direct select-pane by paneId
-        return controllerSelectPane(paneId, opts.tmuxSocketName);
-      } catch {
-        return false;
-      }
+      return controllerSelectPane(panes[paneTarget], opts.tmuxSocketName);
     },
     onQuit: cleanShutdown,
   });

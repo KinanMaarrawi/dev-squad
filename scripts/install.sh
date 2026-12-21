@@ -104,16 +104,29 @@ else
 
   say "◆ Downloading dev-squad (${VERSION}) from ${REPO}..."
   download_file "${BASE_URL}/${ASSET}" "$TAR_FILE"
-  download_file "${BASE_URL}/${ASSET}.sha256" "$SHA_FILE" || true
+  if [ "${DEV_SQUAD_SKIP_CHECKSUM:-0}" = "1" ]; then
+    download_file "${BASE_URL}/${ASSET}.sha256" "$SHA_FILE" || true
+  else
+    download_file "${BASE_URL}/${ASSET}.sha256" "$SHA_FILE"
+  fi
 fi
 
 if [ -s "$SHA_FILE" ]; then
   EXPECTED_SHA="$(awk '{print $1}' "$SHA_FILE")"
   ACTUAL_SHA="$(compute_sha256 "$TAR_FILE")"
-  if [ -n "$ACTUAL_SHA" ] && [ "$EXPECTED_SHA" != "$ACTUAL_SHA" ]; then
+  if [ -z "$ACTUAL_SHA" ]; then
+    if [ "${DEV_SQUAD_SKIP_CHECKSUM:-0}" = "1" ]; then
+      say "⚠ Skipping SHA-256 verification (no sha256sum/shasum/openssl found)."
+    else
+      fail "Cannot verify SHA-256 checksum (install sha256sum, shasum, or openssl)."
+    fi
+  elif [ "$EXPECTED_SHA" != "$ACTUAL_SHA" ]; then
     fail "SHA-256 checksum mismatch! Expected ${EXPECTED_SHA}, got ${ACTUAL_SHA}."
+  else
+    say "✓ Verified SHA-256 checksum (${ACTUAL_SHA%"${ACTUAL_SHA#????????????}"}…)"
   fi
-  [ -n "$ACTUAL_SHA" ] && say "✓ Verified SHA-256 checksum (${ACTUAL_SHA%"${ACTUAL_SHA#????????????}"}…)"
+elif [ -z "$LOCAL_TARBALL" ] && [ "${DEV_SQUAD_SKIP_CHECKSUM:-0}" != "1" ]; then
+  fail "Checksum file missing or empty for downloaded release archive."
 fi
 
 EXTRACT_DIR="$TMP_WORK/extracted"
@@ -121,6 +134,20 @@ mkdir -p "$EXTRACT_DIR"
 tar -xzf "$TAR_FILE" -C "$EXTRACT_DIR"
 
 [ -d "$EXTRACT_DIR/dev-squad" ] || fail "Archive missing top-level dev-squad/ directory."
+
+if [ -z "$INSTALL_DIR" ] || [ "$INSTALL_DIR" = "/" ] || [ "$INSTALL_DIR" = "$HOME" ]; then
+  fail "Unsafe DEV_SQUAD_INSTALL_DIR: '${INSTALL_DIR}'"
+fi
+
+if [ -e "$INSTALL_DIR/.git" ]; then
+  fail "Refusing to overwrite git checkout at ${INSTALL_DIR}. Update via 'git -C \"${INSTALL_DIR}\" pull && npm --prefix \"${INSTALL_DIR}\" run install:global', or set DEV_SQUAD_INSTALL_DIR."
+fi
+
+if [ -d "$INSTALL_DIR" ] && [ -n "$(ls -A "$INSTALL_DIR" 2>/dev/null || true)" ]; then
+  if [ ! -f "$INSTALL_DIR/dist/src/cli/index.js" ] && ! grep -q '"name"[[:space:]]*:[[:space:]]*"dev-squad"' "$INSTALL_DIR/package.json" 2>/dev/null; then
+    fail "Refusing to overwrite existing non-dev-squad directory: ${INSTALL_DIR}"
+  fi
+fi
 
 mkdir -p "$(dirname "$INSTALL_DIR")"
 rm -rf "$INSTALL_DIR"

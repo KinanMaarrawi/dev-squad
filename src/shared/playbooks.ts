@@ -2,6 +2,7 @@ import { brokerRequest } from '../broker/server.js';
 import { captureGitBatonSummary } from './git-radar.js';
 import {
   type AgentId,
+  type DispatchResult,
   type DispatchTarget,
   type SessionSnapshot,
 } from './protocol.js';
@@ -10,7 +11,7 @@ export type PlaybookName = 'split' | 'duel' | 'review' | 'baton';
 
 export interface PlaybookExecutionContext {
   socketPath: string;
-  dispatchToAgent: (target: DispatchTarget, text: string) => Promise<void>;
+  dispatchToAgent: (target: DispatchTarget, text: string) => Promise<DispatchResult>;
 }
 
 export interface PlaybookOutcome {
@@ -19,6 +20,39 @@ export interface PlaybookOutcome {
 }
 
 export async function executePlaybook(
+  baseCtx: PlaybookExecutionContext,
+  playbook: PlaybookName,
+  rawArg: string,
+): Promise<PlaybookOutcome> {
+  const failures: string[] = [];
+  const queued = new Set<AgentId>();
+  const ctx: PlaybookExecutionContext = {
+    ...baseCtx,
+    dispatchToAgent: async (target, text) => {
+      const result = await baseCtx.dispatchToAgent(target, text);
+      if (result && !result.delivered) {
+        failures.push(`@${target}: ${result.reason ?? 'not delivered'}`);
+      }
+      if (result) result.queued?.forEach((agent) => queued.add(agent));
+      return result;
+    },
+  };
+  const outcome = await runPlaybook(ctx, playbook, rawArg);
+  if (failures.length === 0) {
+    if (queued.size === 0) return outcome;
+    const names = [...queued].map((agent) => `@${agent}`).join(' and ');
+    return {
+      ...outcome,
+      summary: `${outcome.summary} Queued for ${names} until free (/queue to manage).`,
+    };
+  }
+  return {
+    ok: false,
+    summary: `/${playbook} was not delivered to every agent (${failures.join('; ')})`,
+  };
+}
+
+async function runPlaybook(
   ctx: PlaybookExecutionContext,
   playbook: PlaybookName,
   rawArg: string,
@@ -46,10 +80,6 @@ export async function executePlaybook(
     await brokerRequest(ctx.socketPath, 'POST', '/messages/system', {
       summary: `Playbook /split launched: ${goal.slice(0, 68)}`,
       body: `Dispatched parallel Core (${leftName}) + Surface (${rightName}) split with automatic scope-claim handshake.`,
-    });
-
-    await brokerRequest(ctx.socketPath, 'POST', '/relay/config', {
-      resetHops: true,
     });
 
     const corePrompt = [
@@ -202,8 +232,8 @@ export async function executePlaybook(
   if (
     lower.includes('gemini->claude') ||
     lower.includes('agy->claude') ||
-    lower === 'claude' ||
-    lower === '@claude'
+    /^@?claude$/.test(lower) ||
+    lower.startsWith('@claude ')
   ) {
     fromAgent = 'gemini';
     toAgent = 'claude';
@@ -265,6 +295,8 @@ export async function executePlaybook(
     await brokerRequest(ctx.socketPath, 'POST', '/relay/config', {
       conserveClaude: true,
       resetHops: true,
+      // The takeover prompt below wakes the new owner; do not wake it twice.
+      wakePending: false,
     });
   }
 

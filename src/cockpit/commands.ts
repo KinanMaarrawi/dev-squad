@@ -1,24 +1,36 @@
 import { brokerRequest } from '../broker/server.js';
+import { openLocalLauncher } from '../cli/doctor.js';
+import { COMMANDS } from '../shared/commands.js';
 import { executePlaybook } from '../shared/playbooks.js';
 import type {
   AgentId,
+  DispatchResult,
   DispatchTarget,
   RelayState,
   SessionSnapshot,
+  WakeResult,
 } from '../shared/protocol.js';
 
 export interface CommandContext {
   socketPath: string;
   currentTarget: DispatchTarget;
   setTarget: (target: DispatchTarget) => void;
-  dispatchPrompt: (target: DispatchTarget, text: string) => Promise<void>;
+  dispatchPrompt: (target: DispatchTarget, text: string) => Promise<DispatchResult>;
   focusPane?: (target: AgentId | 'cockpit') => boolean;
+  openBrowser?: (launcherPath: string) => boolean;
   requestQuit: () => Promise<void> | void;
+}
+
+export interface ReaderPayload {
+  title: string;
+  subtitle: string;
+  body: string;
 }
 
 export interface CommandOutcome {
   flash: string;
   quitting?: boolean;
+  openReader?: ReaderPayload;
 }
 
 export function parseInlineTarget(
@@ -26,7 +38,7 @@ export function parseInlineTarget(
   fallbackTarget: DispatchTarget,
 ): { target: DispatchTarget; prompt: string; overridden: boolean } {
   const trimmed = raw.trim();
-  const match = trimmed.match(/^@(both|all|claude|alpha|gemini|agy|omega)\b\s*(.*)$/i);
+  const match = trimmed.match(/^@(both|all|claude|alpha|gemini|agy|omega)\b\s*([\s\S]*)$/i);
   if (!match) {
     return { target: fallbackTarget, prompt: trimmed, overridden: false };
   }
@@ -51,7 +63,7 @@ export async function handleCockpitInput(
 
   // Slash command handling
   if (trimmed.startsWith('/')) {
-    const spaceIdx = trimmed.indexOf(' ');
+    const spaceIdx = trimmed.search(/\s/);
     const cmd = (spaceIdx === -1 ? trimmed.slice(1) : trimmed.slice(1, spaceIdx)).toLowerCase();
     const arg = spaceIdx === -1 ? '' : trimmed.slice(spaceIdx + 1).trim();
 
@@ -61,9 +73,29 @@ export async function handleCockpitInput(
     }
 
     if (cmd === 'help' || cmd === '?') {
+      const helpLines = COMMANDS.filter((c) => c.surfaces.includes('cockpit')).map((c) => {
+        const aliasNote = c.aliases.length > 0 ? ` (aliases: ${c.aliases.map((a) => `/${a}`).join(', ')})` : '';
+        return `/${c.name}${c.args ? ` ${c.args}` : ''} — ${c.description}${aliasNote}`;
+      });
       return {
         flash:
-          'Playbooks: /split <goal> | /duel <topic> | /review [ref] | /baton · Controls: /conserve /pause /resume /hops <n> /board /radar /web /focus /quit',
+          'Playbooks: /split <goal> | /duel <topic> | /review [ref] | /baton · Controls: /queue /msg [#] /board [#|Title::Detail] /idle /conserve /pause /resume /hops /web /focus /quit',
+        openReader: {
+          title: 'Squad Cockpit Command Reference',
+          subtitle: 'Tab autocompletes /commands · Ctrl+Backspace deletes words',
+          body: [
+            '### Slash Commands',
+            ...helpLines,
+            '',
+            '### Inline Routing & Editor Shortcuts',
+            '@both <prompt> / @claude <prompt> / @gemini <prompt> — Route prompt (omit prompt to switch active target)',
+            'Tab — Complete /command prefix or cycle @both → @claude → @gemini',
+            'Ctrl+Backspace / Alt+Backspace / Ctrl+W — Delete previous word',
+            'Ctrl+Delete / Alt+D — Delete next word',
+            'Ctrl+Left / Ctrl+Right — Move cursor by word',
+            'PageUp / PageDown — Scroll feed or open Reader',
+          ].join('\n'),
+        },
       };
     }
 
@@ -135,6 +167,118 @@ export async function handleCockpitInput(
       };
     }
 
+    if (cmd === 'idle' || cmd === 'reset') {
+      const lower = arg.toLowerCase();
+      const targets: AgentId[] =
+        lower === 'claude' || lower === 'alpha' || lower === '@claude'
+          ? ['claude']
+          : lower === 'gemini' || lower === 'agy' || lower === 'omega' || lower === '@gemini'
+            ? ['gemini']
+            : !lower || lower === 'both' || lower === 'all' || lower === '@both'
+              ? ['claude', 'gemini']
+              : [];
+      if (targets.length === 0) {
+        return { flash: 'Usage: /idle [claude|gemini|both]' };
+      }
+      for (const slot of targets) {
+        await brokerRequest(ctx.socketPath, 'POST', '/agents/status', {
+          agent: slot,
+          status: 'idle',
+        });
+      }
+      return {
+        flash: `Marked ${targets.join(' & ')} IDLE (any queued prompts for idle slots will now dispatch).`,
+      };
+    }
+
+    if (cmd === 'queue') {
+      const snap = await brokerRequest<SessionSnapshot>(
+        ctx.socketPath,
+        'GET',
+        '/snapshot',
+      );
+      const queue = snap.queuedPrompts ?? [];
+      if (!arg || arg.toLowerCase() === 'list') {
+        if (queue.length === 0) {
+          return { flash: 'Prompt queue is empty.' };
+        }
+        const body = queue
+          .map(
+            (q, i) =>
+              `### #${i + 1} · @${q.agent} (${q.id})\nReason: ${q.reason} · Queued at ${new Date(q.createdAt).toTimeString().slice(0, 8)}\n\n${q.text}`,
+          )
+          .join('\n\n');
+        return {
+          flash: `${queue.length} queued prompt(s) — use /queue send <#> or /queue cancel <#>.`,
+          openReader: {
+            title: `Pending Prompt Queue (${queue.length})`,
+            subtitle: 'Use /queue send <#> or /queue cancel <#>',
+            body,
+          },
+        };
+      }
+
+      const parts = arg.split(/\s+/);
+      const sub = parts[0]!.toLowerCase();
+      const ref = parts[1] ?? '1';
+
+      if (sub === 'cancel' && ref.toLowerCase() === 'all') {
+        let count = 0;
+        for (const q of queue) {
+          const r = await brokerRequest<{ cancelled: boolean }>(
+            ctx.socketPath,
+            'POST',
+            '/queue/cancel',
+            { id: q.id },
+          );
+          if (r.cancelled) count++;
+        }
+        return { flash: `Cancelled ${count} queued prompt(s).` };
+      }
+
+      const idx = Number(ref.replace('#', '')) - 1;
+      const item = queue.find((q) => q.id === ref) ?? queue[idx];
+      if (!item) {
+        return {
+          flash: `No queued prompt matching "${ref}" (queued: ${queue.length}).`,
+        };
+      }
+
+      if (sub === 'send') {
+        const res = await brokerRequest<WakeResult>(
+          ctx.socketPath,
+          'POST',
+          '/queue/send',
+          { id: item.id },
+        );
+        if (!res.delivered) {
+          return {
+            flash:
+              res.blocked === 'dialog'
+                ? `Refused while @${item.agent} has an open dialog — answer it via /focus ${item.agent} first.`
+                : `Send failed for @${item.agent}: ${res.reason ?? 'not delivered'}`,
+          };
+        }
+        return { flash: `Sent queued prompt to @${item.agent} immediately.` };
+      }
+
+      if (sub === 'cancel') {
+        const res = await brokerRequest<{ cancelled: boolean }>(
+          ctx.socketPath,
+          'POST',
+          '/queue/cancel',
+          { id: item.id },
+        );
+        return {
+          flash: res.cancelled
+            ? `Cancelled queued prompt for @${item.agent}.`
+            : 'Queued prompt was already delivered or removed.',
+        };
+      }
+
+      return { flash: 'Usage: /queue [send|cancel] [#|all]' };
+    }
+
     if (cmd === 'split' || cmd === 'duel' || cmd === 'debate' || cmd === 'review' || cmd === 'baton' || cmd === 'handoff') {
       const normalized =
         cmd === 'debate' ? 'duel' : cmd === 'handoff' ? 'baton' : (cmd as 'split' | 'duel' | 'review' | 'baton');
@@ -150,14 +294,67 @@ export async function handleCockpitInput(
     }
 
     if (cmd === 'board') {
-      if (!arg) {
+      if (!arg || arg.toLowerCase() === 'list') {
         const snap = await brokerRequest<SessionSnapshot>(
           ctx.socketPath,
           'GET',
           '/snapshot',
         );
+        if (snap.board.length === 0) {
+          return {
+            flash: 'Blackboard has 0 item(s). Add one with: /board Title :: Detail',
+          };
+        }
+        const latest = snap.board[snap.board.length - 1]!;
+        const allItemsDoc = snap.board
+          .map(
+            (item, idx) =>
+              `### #${idx + 1} [${item.kind.toUpperCase()} · ${item.status}] ${item.title}\nAuthor: ${item.author}${item.owner ? ` · Owner: ${item.owner}` : ''}${
+                item.files && item.files.length > 0 ? ` · Files: ${item.files.join(', ')}` : ''
+              }\n\n${item.detail || '(no detail)'}`,
+          )
+          .join('\n\n');
         return {
-          flash: `Blackboard has ${snap.board.length} item(s). Add one with: /board Title :: Detail`,
+          flash: `Blackboard (${snap.board.length}): #${snap.board.length} [${latest.kind}/${latest.status}] ${latest.title} (use /board <1-${snap.board.length}>)`,
+          openReader: {
+            title: `Shared Squad Blackboard (${snap.board.length} items)`,
+            subtitle: 'Add items with /board Title :: Detail',
+            body: allItemsDoc,
+          },
+        };
+      }
+      if (!arg.includes('::') && /^#?\d+$/.test(arg)) {
+        const snap = await brokerRequest<SessionSnapshot>(
+          ctx.socketPath,
+          'GET',
+          '/snapshot',
+        );
+        const idx = Number(arg.replace('#', '')) - 1;
+        const item = snap.board[idx];
+        if (!item) {
+          return {
+            flash: `No Blackboard item #${idx + 1} (total: ${snap.board.length}).`,
+          };
+        }
+        const fullDoc = [
+          `### [${item.kind.toUpperCase()}] ${item.title}`,
+          `Status: ${item.status} · Author: ${item.author}${item.owner ? ` · Owner: ${item.owner}` : ''}`,
+          `Updated: ${item.updatedAt}`,
+          ...(item.files && item.files.length > 0
+            ? [`Files: ${item.files.join(', ')}`]
+            : []),
+          '',
+          item.detail || '(no detail)',
+        ].join('\n');
+        return {
+          flash: `#${idx + 1} [${item.kind}/${item.status}] ${item.title}: ${
+            item.detail ? item.detail.replace(/\s+/g, ' ') : '(no detail)'
+          }`,
+          openReader: {
+            title: `Blackboard #${idx + 1}/${snap.board.length} · [${item.kind.toUpperCase()}] ${item.title}`,
+            subtitle: `${item.status} · by ${item.author}`,
+            body: fullDoc,
+          },
         };
       }
       const parts = arg.split('::');
@@ -171,6 +368,44 @@ export async function handleCockpitInput(
         status: 'open',
       });
       return { flash: `Added to Squad Blackboard: "${title}"` };
+    }
+
+    if (cmd === 'msg' || cmd === 'last') {
+      const snap = await brokerRequest<SessionSnapshot>(
+        ctx.socketPath,
+        'GET',
+        '/snapshot',
+      );
+      const msgs = snap.recentMessages;
+      if (msgs.length === 0) {
+        return { flash: 'No messages in squad feed yet.' };
+      }
+      const requested = arg ? Number(arg.replace('#', '')) : msgs.length;
+      const idx =
+        Number.isInteger(requested) && requested >= 1 && requested <= msgs.length
+          ? requested - 1
+          : msgs.length - 1;
+      const m = msgs[idx]!;
+      const bodyPreview = (m.body || m.summary).replace(/\s+/g, ' ');
+      const fullDoc = [
+        `### ${m.from.toUpperCase()} → ${m.to.toUpperCase()} [${m.kind}]`,
+        `Summary: ${m.summary}`,
+        `Time: ${m.ts} · Hop: ${m.hop}`,
+        ...(m.filesChanged && m.filesChanged.length > 0
+          ? [`Files Changed: ${m.filesChanged.join(', ')}`]
+          : []),
+        '',
+        m.body || m.summary,
+      ].join('\n');
+
+      return {
+        flash: `Msg #${idx + 1}/${msgs.length} [${m.from}→${m.to} ${m.kind}]: ${bodyPreview}`,
+        openReader: {
+          title: `Packet #${idx + 1}/${msgs.length} · ${m.from.toUpperCase()} → ${m.to.toUpperCase()} [${m.kind}]`,
+          subtitle: m.summary,
+          body: fullDoc,
+        },
+      };
     }
 
     if (cmd === 'radar') {
@@ -194,10 +429,22 @@ export async function handleCockpitInput(
         'GET',
         '/snapshot',
       );
+      if (!snap.webUrl) {
+        return {
+          flash: 'Web Mission Control disabled (launch dev-squad without --no-web).',
+        };
+      }
+      const login = await brokerRequest<{
+        url: string;
+        expiresAt: string;
+        launcherPath: string;
+      }>(ctx.socketPath, 'GET', '/web/login-url');
+      const opener = ctx.openBrowser ?? openLocalLauncher;
+      const opened = opener(login.launcherPath);
       return {
-        flash: snap.webUrl
-          ? `Flight Deck Web Mission Control live at ${snap.webUrl}`
-          : 'Web Mission Control disabled (launch dev-squad with --web or default).',
+        flash: opened
+          ? `Opened Flight Deck in browser · Fallback 5m sign-in link: ${login.url}`
+          : `Flight Deck sign-in link (single-use, 5m): ${login.url}`,
       };
     }
 
@@ -223,8 +470,9 @@ export async function handleCockpitInput(
       );
       const c = snap.agents.claude;
       const g = snap.agents.gemini;
+      const qLen = snap.queuedPrompts?.length ?? 0;
       return {
-        flash: `Claude=${c.status} (${c.claimedFiles.length} claims) · Gemini=${g.status} (${g.claimedFiles.length} claims) · Hops=${snap.relay.hopCount}/${snap.relay.maxHops}`,
+        flash: `Claude=${c.status}${c.statusReason ? `(${c.statusReason})` : ''} (${c.claimedFiles.length} claims) · Gemini=${g.status}${g.statusReason ? `(${g.statusReason})` : ''} (${g.claimedFiles.length} claims) · Hops=${snap.relay.hopCount}/${snap.relay.maxHops}${qLen > 0 ? ` · Queued=${qLen}` : ''}`,
       };
     }
 
@@ -249,7 +497,27 @@ export async function handleCockpitInput(
     resetHops: true,
   });
 
-  await ctx.dispatchPrompt(target, promptText);
+  const dispatchRes = await ctx.dispatchPrompt(target, promptText);
+  if (dispatchRes && !dispatchRes.delivered) {
+    return {
+      flash:
+        dispatchRes.blocked === 'dialog'
+          ? `Blocked: @${target} has an open dialog in its pane — run /focus ${target} to answer.`
+          : `Dispatch failed for @${target}: ${
+              dispatchRes.reason ?? 'target pane unavailable'
+            }`,
+    };
+  }
+
+  if (dispatchRes && dispatchRes.queued && dispatchRes.queued.length > 0) {
+    const why =
+      dispatchRes.blocked === 'dialog'
+        ? 'dialog open in pane'
+        : 'currently busy';
+    return {
+      flash: `Queued for @${dispatchRes.queued.join(', @')} (${why} · /queue send or /queue cancel).`,
+    };
+  }
 
   return {
     flash: `Dispatched to @${target} (relay hops reset to 0).`,

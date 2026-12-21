@@ -1,4 +1,4 @@
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -33,24 +33,70 @@ export function locateBinary(name: string): {
     path.join('/usr/bin', name),
   );
 
+  let firstDanglingSymlink: string | undefined;
+
   for (const candidate of candidates) {
     try {
       const stat = fs.statSync(candidate);
       if (stat.isFile()) {
+        fs.accessSync(candidate, fs.constants.X_OK);
         return { found: true, path: candidate };
       }
     } catch {
       try {
         const lstat = fs.lstatSync(candidate);
-        if (lstat.isSymbolicLink()) {
-          return { found: true, path: candidate, danglingSymlink: true };
+        if (lstat.isSymbolicLink() && !firstDanglingSymlink) {
+          firstDanglingSymlink = candidate;
         }
       } catch {
         // continue
       }
     }
   }
+  if (firstDanglingSymlink) {
+    return { found: true, path: firstDanglingSymlink, danglingSymlink: true };
+  }
   return { found: false };
+}
+
+/**
+ * Opens a local 0600 HTML launcher file in the user's browser without putting any secret login
+ * ticket in command-line arguments (which are world-readable via `ps`).
+ */
+export function openLocalLauncher(launcherPath: string): boolean {
+  if (process.env.DEV_SQUAD_NO_BROWSER === '1') {
+    return false;
+  }
+  try {
+    if (process.platform === 'darwin') {
+      const openBin = locateBinary('open');
+      if (!openBin.found || !openBin.path) return false;
+      const child = spawn(openBin.path, [launcherPath], {
+        detached: true,
+        stdio: 'ignore',
+      });
+      child.on('error', () => {});
+      child.unref();
+      return true;
+    }
+    if (process.platform === 'linux') {
+      if (!process.env.DISPLAY && !process.env.WAYLAND_DISPLAY) {
+        return false;
+      }
+      const xdgBin = locateBinary('xdg-open');
+      if (!xdgBin.found || !xdgBin.path) return false;
+      const child = spawn(xdgBin.path, [launcherPath], {
+        detached: true,
+        stdio: 'ignore',
+      });
+      child.on('error', () => {});
+      child.unref();
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
 }
 
 export function runDoctor(homeDir = os.homedir()): DoctorReport {
@@ -135,33 +181,84 @@ export function runDoctor(homeDir = os.homedir()): DoctorReport {
   }
 
   // 7. Antigravity Plugin registration
-  const pluginDir = path.join(
-    homeDir,
-    '.gemini',
-    'config',
-    'plugins',
-    'dev-squad',
-  );
+  const geminiConfigRoot = path.join(homeDir, '.gemini', 'config');
+  const pluginDir = path.join(geminiConfigRoot, 'plugins', 'dev-squad');
+  const mcpConfigPath = path.join(pluginDir, 'mcp_config.json');
   const hasPluginFiles =
     fs.existsSync(path.join(pluginDir, 'plugin.json')) &&
-    fs.existsSync(path.join(pluginDir, 'mcp_config.json')) &&
+    fs.existsSync(mcpConfigPath) &&
     fs.existsSync(path.join(pluginDir, 'hooks.json'));
+
+  let pluginStatus: 'ok' | 'warn' = hasPluginFiles ? 'ok' : 'warn';
+  let pluginDetail = hasPluginFiles
+    ? pluginDir
+    : 'Not installed yet (run `dev-squad install` or `npm run install:global`)';
+
+  if (hasPluginFiles) {
+    try {
+      const mcpRaw = JSON.parse(fs.readFileSync(mcpConfigPath, 'utf8')) as {
+        mcpServers?: {
+          'dev-squad'?: { command?: string; args?: string[] };
+        };
+      };
+      const srv = mcpRaw.mcpServers?.['dev-squad'];
+      if (
+        !srv?.command ||
+        !fs.existsSync(srv.command) ||
+        !srv.args?.[0] ||
+        !fs.existsSync(srv.args[0])
+      ) {
+        pluginStatus = 'warn';
+        pluginDetail = `${pluginDir} (stale binary/script path — re-run \`dev-squad install\`)`;
+      }
+      const cfgPath = path.join(geminiConfigRoot, 'config.json');
+      if (fs.existsSync(cfgPath)) {
+        const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as {
+          plugins?: { 'dev-squad'?: { enabled?: boolean } };
+        };
+        if (cfg.plugins?.['dev-squad']?.enabled === false) {
+          pluginStatus = 'warn';
+          pluginDetail = `${pluginDir} (disabled in config.json — re-run \`dev-squad install\`)`;
+        }
+      }
+    } catch {
+      pluginStatus = 'warn';
+      pluginDetail = `${pluginDir} (malformed config — re-run \`dev-squad install\`)`;
+    }
+  }
+
   checks.push({
     name: 'Antigravity dev-squad Plugin',
-    status: hasPluginFiles ? 'ok' : 'warn',
-    detail: hasPluginFiles
-      ? pluginDir
-      : 'Not installed yet (run `dev-squad install` or `npm run install:global`)',
+    status: pluginStatus,
+    detail: pluginDetail,
   });
 
   // 8. Global wrapper
   const wrapperPath = path.join(homeDir, '.local', 'bin', 'dev-squad');
+  let wrapperStatus: 'ok' | 'warn' = fs.existsSync(wrapperPath) ? 'ok' : 'warn';
+  let wrapperDetail = fs.existsSync(wrapperPath)
+    ? wrapperPath
+    : 'Not installed yet (run `dev-squad install` or `npm run install:global`)';
+
+  if (wrapperStatus === 'ok') {
+    try {
+      const firstLine = fs.readFileSync(wrapperPath, 'utf8').split('\n')[0] ?? '';
+      if (firstLine.startsWith('#!')) {
+        const shebangBin = firstLine.slice(2).trim();
+        if (shebangBin && !fs.existsSync(shebangBin)) {
+          wrapperStatus = 'warn';
+          wrapperDetail = `${wrapperPath} (pinned Node ${shebangBin} missing — re-run \`dev-squad install\`)`;
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+
   checks.push({
     name: 'Global CLI Wrapper',
-    status: fs.existsSync(wrapperPath) ? 'ok' : 'warn',
-    detail: fs.existsSync(wrapperPath)
-      ? wrapperPath
-      : 'Not installed yet (run `dev-squad install` or `npm run install:global`)',
+    status: wrapperStatus,
+    detail: wrapperDetail,
   });
 
   const ok = checks.every((c) => c.status !== 'fail');

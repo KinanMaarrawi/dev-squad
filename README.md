@@ -81,6 +81,8 @@ To pin a specific release version:
 curl -fsSL https://raw.githubusercontent.com/KinanMaarrawi/dev-squad/main/scripts/install.sh | DEV_SQUAD_VERSION=v0.1.0 sh
 ```
 
+*(Note: `install.sh` requires SHA-256 checksum verification by default using `sha256sum`, `shasum`, or `openssl`. On minimal containers lacking all three, set `DEV_SQUAD_SKIP_CHECKSUM=1` explicitly to opt out.)*
+
 ### Option 2: Download Release Tarball Manually (or Airgapped / Offline Install)
 
 Download `dev-squad.tar.gz` (and optional `dev-squad.tar.gz.sha256`) from [**GitHub Releases**](https://github.com/KinanMaarrawi/dev-squad/releases), copy it to the target machine, and run:
@@ -107,11 +109,15 @@ dev-squad doctor
 
 ### Updating & Uninstalling
 
-- **Update:** Re-run the 1-line `curl ... | sh` command above (or `git pull && npm run install:global` if installed from source).
+- **Update (Prebuilt Release Install):** Re-run the 1-line `curl ... | sh` command above.
+- **Update (Source / Git Clone Install):** `install.sh` and `uninstall --purge` intentionally refuse to overwrite or delete any directory containing `.git` to protect local work. If you cloned into `~/.local/share/dev-squad` (Option 3), update via Git instead:
+  ```bash
+  git -C ~/.local/share/dev-squad pull && npm --prefix ~/.local/share/dev-squad run install:global
+  ```
 - **Uninstall:**
   ```bash
   dev-squad uninstall           # Removes ~/.local/bin/dev-squad and Antigravity plugin cleanly
-  dev-squad uninstall --purge   # Also removes ~/.local/share/dev-squad and saved session state
+  dev-squad uninstall --purge   # Also removes saved sessions/ and non-git ~/.local/share/dev-squad install
   ```
 
 ### What the Installer Configures
@@ -187,13 +193,17 @@ You can click directly into any of the 3 `tmux` panes with your mouse (to approv
 ### Keyboard Shortcuts
 | Key | Action |
 | :--- | :--- |
-| `Tab` | Cycle active prompt target: `[@BOTH ▸]` → `[@CLAUDE ▸]` → `[@GEMINI ▸]` |
+| `Tab` | Autocomplete leading `/command` prefix, or cycle target: `[@BOTH ▸]` → `[@CLAUDE ▸]` → `[@GEMINI ▸]` |
 | `Enter` | Dispatch prompt or execute `/command` |
-| `Up` / `Down` | Navigate Cockpit input history |
-| `PageUp` / `PageDown` | Scroll the live Peer & Operator Feed |
+| `Ctrl+Backspace` / `Alt+Backspace` | Delete previous word (also `Ctrl+W`; stops cleanly at spaces & path slashes) |
+| `Ctrl+Delete` / `Alt+D` | Delete next word forward |
+| `Ctrl+Left` / `Ctrl+Right` | Jump cursor backward / forward by word |
+| `Up` / `Down` | Navigate Cockpit input history (or scroll open Reader) |
+| `PageUp` / `PageDown` | Scroll the live Peer & Operator Feed (or open Reader) |
+| `Esc` / `q` | Close the full-pane `/msg` or `/board` Reader modal |
 | `Ctrl+A` / `Ctrl+E` | Jump cursor to start / end of input |
-| `Ctrl+W` / `Ctrl+U` | Delete previous word / clear entire input line |
-| `Ctrl+C` | Clear input line (if non-empty), or cleanly shut down session (if empty) |
+| `Ctrl+K` / `Ctrl+U` | Delete to end of line / clear entire input line |
+| `Ctrl+C` | Clear input line (if non-empty), close Reader, or shut down session (if empty) |
 
 ### Inline Routing & Slash Commands
 | Input | Description |
@@ -205,28 +215,32 @@ You can click directly into any of the 3 `tmux` panes with your mouse (to approv
 | `/duel <topic>` | Launch 2-round read-only adversarial duel (alias: `/debate`) |
 | `/review [arg]` | Launch strict read-only code review |
 | `/baton [arg]` | Pass full ownership, file claims & git diff context to surviving agent (alias: `/handoff`) |
+| `/queue [send\|cancel] [#]` | Inspect, immediately send, or cancel prompts held for a busy/dialog-blocked agent |
+| `/idle [claude\|gemini\|both]` | Reset a stuck `BUSY` / `LIMITED` agent status to `IDLE` (alias: `/reset`) |
 | `/conserve [on\|off]` | Toggle **Quota-Shield** for Claude (alias: `/shield`) |
 | `/pause` | Pause automatic peer wakeup/continuation (messages still queue safely in inboxes) |
 | `/resume` | Re-enable auto-relay and reset hop counter to `0` |
 | `/hops <1-50\|reset>` | Change max auto-relay hop cap (default `4`) or reset current hop count |
-| `/board Title :: Detail` | Add a user task/contract note directly to the Squad Blackboard |
+| `/board [1-N \| Title :: Detail]` | Open Blackboard items in the scrollable Reader (`1-N` opens item `#N`) or add a new item |
+| `/msg [1-N]` | Open full untruncated message `#N` (default: latest) in the scrollable Reader (alias: `/last`) |
 | `/radar` | Force an immediate Git Collision Radar scan |
-| `/web` | Display the active localhost Flight Deck Web Mission Control URL |
+| `/web` | Mint a fresh 5-minute single-use sign-in link and open Flight Deck via a private `0600` launcher |
 | `/focus <claude\|gemini>` | Move `tmux` focus to top-left or top-right native TUI pane |
-| `/status` | Flash live agent states, claim counts, and hop gauge |
-| `/help` | Show quick command summary |
+| `/status` | Flash live agent states, claim counts, queue depth, and hop gauge |
+| `/help` | Open full Command Reference in the scrollable Reader |
 | `/quit` | Cleanly shut down Broker, Web server, and `tmux` session (aliases: `/exit`, `/q`) |
 
 ---
 
 ## Flight Deck Web Mission Control
 
-Every session starts a zero-dependency localhost web dashboard (`http://127.0.0.1:<port>`, printed on launch and visible in the Cockpit header bar or via `/web` and `dev-squad status`; disable anytime with `--no-web` or pin a port with `--web-port 4545`).
+Every session starts a private localhost web dashboard (`http://127.0.0.1:<port>`, protected by per-session `HttpOnly; SameSite=Strict` cookies so other local users on a shared machine cannot view or control your session; open anytime via `dev-squad web` or `/web`, disable with `--no-web`, or pin a port with `--web-port 4545`).
 
-- **Auto-Relay Circuit Strip:** Live agent status badges (`IDLE`, `BUSY`, `INIT`), claimed scope chips, visual hop-segment meter (`0 / 4`), plus 1-click **Pause Relay**, **Reset Hops**, and **Quota Shield** toggles.
-- **Git Territory & Collision Radar:** Live scan of `git status --porcelain` cross-referenced with agent claims—highlighting `OWNER: claude`, `OWNER: gemini`, `UNCLAIMED` dirty files, or red `CLAIM CONFLICT` alerts.
-- **Shared Squad Blackboard:** Live stream of `[CONTRACT]`, `[TASK]`, `[FINDING]`, `[DECISION]`, and `[BATON]` items posted by either agent or operator.
-- **Interactive Command & Playbook Dock:** Dispatch prompts to `@both`, `@claude`, or `@gemini`, or launch `/split`, `/duel`, `/review`, and `/baton` directly from your browser.
+- **Authenticated Multi-User Guard:** Single-use 5-minute sign-in tickets minted only over the owner's `0600` Unix socket (`dev-squad web` / `/web`), launched via a private `0600` HTML forwarder so secrets never appear in `ps` arguments.
+- **Auto-Relay Circuit & Rich Slot Status:** Live agent status badges (`IDLE`, `BUSY`, `WAITING` when a dialog needs input in `tmux`, and `LIMITED` on quota/rate errors with 1-click **Pass `/baton`** and **Mark Idle** controls), claimed scope chips, and hop-segment meter.
+- **Pending Prompt Queue:** Prompts dispatched to a `BUSY` or `WAITING` agent queue automatically instead of pasting mid-turn or accidentally answering an open permission dialog, with 1-click **Send Now** and **Cancel** controls.
+- **Live Highlighted Multi-Line Composer:** Auto-expanding `<textarea>` with live token highlighting (`/commands`, red unknown commands, `@targets`, args, and file paths), `Tab` command autocomplete, `Shift+Enter` wrapping, and `Ctrl+Backspace` word deletion.
+- **Git Territory & Collision Radar + Blackboard:** Live `git status` territory tracking and expandable Blackboard contracts/findings.
 
 ---
 
@@ -252,7 +266,8 @@ Usage:
   dev-squad [options]         Launch 3-pane squad in current repository (default: claude + agy)
   dev-squad twin [options]    Launch Twin-AGY squad (agy + agy — zero Claude tokens)
   dev-squad demo [options]    Launch interactive Zero-Token Simulator squad
-  dev-squad status            Inspect active session status, claims, hops, radar & Web URL
+  dev-squad web [--no-open]   Open Web Flight Deck with a fresh single-use sign-in link
+  dev-squad status            Inspect active session status, claims, queue, hops & radar
   dev-squad attach            Re-attach to the active tmux squad session for this workspace
   dev-squad stop [--all]      Cleanly stop active dev-squad session(s)
   dev-squad install           Install ~/.local/bin/dev-squad and ~/.gemini/config/plugins/dev-squad
@@ -268,6 +283,7 @@ Launch Options:
   --no-web                    Disable localhost Web Mission Control HTTP server
   --no-attach, --detach       Start tmux session & broker in background without attaching
   --tmux-socket <name>        Run inside an isolated tmux -L <name> server
+  -v, --version               Print dev-squad version
   -h, --help                  Show help message
 ```
 
