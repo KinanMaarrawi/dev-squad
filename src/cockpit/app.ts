@@ -603,6 +603,12 @@ export async function runCockpitApp(options: CockpitAppOptions): Promise<void> {
       cols: process.stdout.columns || 120,
       rows: process.stdout.rows || 14,
     });
+    if (frame.clampedScrollOffset !== undefined) {
+      ed.scrollOffset = frame.clampedScrollOffset;
+    }
+    if (ed.reader && frame.clampedReaderScrollTop !== undefined) {
+      ed.reader.scrollTop = frame.clampedReaderScrollTop;
+    }
     process.stdout.write(frame.ansi);
   };
 

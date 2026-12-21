@@ -8,7 +8,9 @@ import { PassThrough } from 'node:stream';
 import { after, before, describe, it } from 'node:test';
 import { brokerRequest, startBrokerServer } from '../src/broker/server.js';
 import type { PollStopResult } from '../src/broker/relay.js';
+import { SessionStateStore } from '../src/broker/state.js';
 import { runHookCli } from '../src/hooks/handler.js';
+import { JsonRpcStdioTransport } from '../src/mcp/jsonrpc.js';
 import { runMcpStdioServer } from '../src/mcp/server.js';
 import { resolveActiveSession } from '../src/shared/paths.js';
 import { executePlaybook } from '../src/shared/playbooks.js';
@@ -1173,5 +1175,55 @@ describe('dev-squad core: broker, relay, quota-shield, radar, MCP, and hooks', (
     assert.equal(kinds('/spl'), 'command=/spl');
     assert.equal(kinds('/spl x'), 'unknown-command=/spl text=x');
     assert.equal(kinds(''), '');
+  });
+
+  it('handles fragmented Content-Length headers, rejects oversized frames, and bounds message history', async () => {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const transport = new JsonRpcStdioTransport(input, output);
+    const received: unknown[] = [];
+    transport.onMessage((req) => {
+      received.push(req);
+      transport.send({ jsonrpc: '2.0', id: req.id ?? null, result: { ok: true } });
+    });
+    transport.start();
+
+    const chunks: string[] = [];
+    output.on('data', (c: Buffer) => chunks.push(c.toString('utf8')));
+
+    const payload = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' });
+    const frame = `Content-Length: ${Buffer.byteLength(payload)}\r\n\r\n${payload}`;
+    // Deliver header split right in the middle of "Content-Length:"
+    input.write(frame.slice(0, 8));
+    await new Promise((r) => setTimeout(r, 15));
+    input.write(frame.slice(8));
+    await until(() => received.length === 1, 'fragmented Content-Length request');
+    assert.equal(transport.getDetectedFraming(), 'content-length');
+    assert.ok(chunks.join('').startsWith('Content-Length: '));
+
+    // Oversized Content-Length header returns JSON-RPC Invalid Request (-32600) cleanly
+    input.write('Content-Length: 99999999\r\n\r\n');
+    await until(() => chunks.join('').includes('-32600'), 'oversized Content-Length rejection');
+    input.end();
+
+    // SessionStateStore caps retained messages in memory & messages.jsonl
+    const store = new SessionStateStore({
+      sessionId: 'core-cap-20',
+      workspaceRoot: tmpRoot,
+      tmuxSessionName: 't-cap',
+      maxRetainedMessages: 12,
+    });
+    for (let i = 1; i <= 20; i++) {
+      store.appendSystemNotice({ summary: `notice-${i}`, body: `body-${i}` });
+    }
+    const snap = store.getSnapshot();
+    assert.equal(snap.recentMessages.length, 12);
+    assert.equal(snap.recentMessages[0]!.summary, 'notice-9');
+    assert.equal(snap.recentMessages.at(-1)!.summary, 'notice-20');
+    const jsonlLines = fs
+      .readFileSync(path.join(store.sessionDir, 'messages.jsonl'), 'utf8')
+      .trim()
+      .split('\n');
+    assert.equal(jsonlLines.length, 12);
   });
 });

@@ -34,7 +34,7 @@ function readPackageVersion(): string {
       // try next candidate
     }
   }
-  return '0.1.0';
+  return '0.2.0';
 }
 
 function printHelp(): void {
@@ -42,8 +42,8 @@ function printHelp(): void {
 
 Usage:
   dev-squad [options]         Launch 3-pane squad in current repository (default: claude + agy)
-  dev-squad twin [options]    Launch Twin-AGY squad (agy + agy — zero Claude tokens!)
-  dev-squad demo [options]    Launch interactive Zero-Token Simulator squad (try everything free!)
+  dev-squad twin [options]    Launch Twin-AGY squad (agy + agy)
+  dev-squad demo [options]    Launch local simulated squad for offline testing
   dev-squad web [--no-open]   Open Web Flight Deck with a fresh single-use sign-in link
   dev-squad status            Inspect active session status, claims, queue, hops & radar
   dev-squad attach            Re-attach to the active tmux squad session for this workspace
@@ -54,7 +54,7 @@ Usage:
 
 Launch Options:
   --twin, --twin-agy          Run two independent Antigravity (agy --no-server) panes (Core + Surface)
-  --demo                      Run interactive zero-token simulated agents connected to the real Broker
+  --demo                      Run local simulated agents connected to the real Broker
   --conserve, --shield        Start with Quota-Shield ON (Claude only wakes on /review or @claude)
   --hops <n>                  Set auto-relay hop cap (default: 4)
   --web-port <port>           Pin localhost port for Flight Deck Web Mission Control (default: random)

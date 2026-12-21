@@ -3,25 +3,15 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { brokerRequest } from '../dist/src/broker/server.js';
-import { launchSquadSession } from '../dist/src/cli/bootstrap.js';
-import { TmuxController, buildTmuxEnv } from '../dist/src/tmux/controller.js';
+import { renderCockpitFrame } from '../dist/src/cockpit/render.js';
+import { getLineupProfiles } from '../dist/src/shared/protocol.js';
+import { renderMissionControlHtml } from '../dist/src/web/mission-control.js';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const assetsDir = path.join(repoRoot, 'assets');
 fs.mkdirSync(assetsDir, { recursive: true });
 
 const tmpWork = fs.mkdtempSync(path.join(os.tmpdir(), 'dsq-shot-'));
-process.env.DEV_SQUAD_STATE_DIR = path.join(tmpWork, 'state');
-process.env.DEV_SQUAD_RUNTIME_DIR = path.join(tmpWork, 'rt');
-process.env.DEV_SQUAD_SIM_FAST = '1';
-
-const tmuxSocketName = `shot-${Date.now().toString(36)}`;
-const tmuxEnv = buildTmuxEnv(tmuxSocketName);
-
-function sleep(ms) {
-  return new Promise((r) => setTimeout(r, ms));
-}
 
 function xterm256ToHex(n) {
   const std = [
@@ -53,9 +43,14 @@ function escHtml(s) {
 }
 
 function ansiLinesToHtml(rawText, targetRows, targetCols) {
-  const lines = rawText.replace(/\r/g, '').split('\n');
-  // tmux capture-pane -p adds a trailing empty element after final newline
-  if (lines.length > targetRows && lines[lines.length - 1] === '') {
+  // Strip cursor-positioning / line-clear control sequences emitted by renderCockpitFrame
+  const cleaned = rawText
+    .replace(/\x1b\[H/g, '')
+    .replace(/\x1b\[2K/g, '')
+    .replace(/\x1b\[\d+;\d+H/g, '')
+    .replace(/\r/g, '');
+  const lines = cleaned.split('\n');
+  while (lines.length > targetRows && lines[lines.length - 1] === '') {
     lines.pop();
   }
   while (lines.length < targetRows) lines.push('');
@@ -68,6 +63,7 @@ function ansiLinesToHtml(rawText, targetRows, targetCols) {
     let bg = null;
     let bold = false;
     let dim = false;
+    let underline = false;
 
     let out = '';
     let spanOpen = false;
@@ -79,6 +75,7 @@ function ansiLinesToHtml(rawText, targetRows, targetCols) {
       if (bg) styles.push(`background:${bg}`);
       if (bold) styles.push('font-weight:700');
       if (dim) styles.push('opacity:0.65');
+      if (underline) styles.push('text-decoration:underline');
       if (styles.length > 0) {
         out += `<span style="${styles.join(';')}">`;
         spanOpen = true;
@@ -107,13 +104,18 @@ function ansiLinesToHtml(rawText, targetRows, targetCols) {
               bg = null;
               bold = false;
               dim = false;
+              underline = false;
             } else if (code === 1) {
               bold = true;
             } else if (code === 2) {
               dim = true;
+            } else if (code === 4) {
+              underline = true;
             } else if (code === 22) {
               bold = false;
               dim = false;
+            } else if (code === 24) {
+              underline = false;
             } else if (code === 39) {
               fg = null;
             } else if (code === 49) {
@@ -146,11 +148,13 @@ function ansiLinesToHtml(rawText, targetRows, targetCols) {
         }
       }
 
+      const cp = line.codePointAt(i);
+      const step = cp > 0xffff ? 2 : 1;
       if (visibleCols < targetCols) {
-        out += escHtml(line[i]);
+        out += escHtml(line.slice(i, i + step));
         visibleCols++;
       }
-      i++;
+      i += step;
     }
 
     if (visibleCols < targetCols) {
@@ -163,131 +167,272 @@ function ansiLinesToHtml(rawText, targetRows, targetCols) {
   return renderedRows.join('');
 }
 
-const launched = await launchSquadSession({
-  workspaceRoot: repoRoot,
-  lineup: 'demo',
-  maxHops: 4,
-  conserveClaude: false,
-  enableWeb: true,
-  attach: false,
-  tmuxSocketName,
+const baseTime = Date.UTC(2026, 11, 21, 14, 18, 12);
+const ts = (offsetSec) => new Date(baseTime + offsetSec * 1000).toISOString();
+const profiles = getLineupProfiles('claude+agy');
+
+const snapshot = {
+  sessionId: 'sq-7f3a9c12',
+  workspaceRoot: '/home/dev/acme-api',
+  tmuxSessionName: 'dev-squad-acme-api-7f3a9c12',
+  createdAt: ts(0),
+  lineup: 'claude+agy',
+  webUrl: 'http://127.0.0.1:4545',
+  agents: {
+    claude: {
+      id: 'claude',
+      status: 'idle',
+      updatedAt: ts(46),
+      claimedFiles: ['src/auth', 'src/broker/web-auth.ts', 'tests/auth.test.ts'],
+      claimNote: 'Core OAuth2 PKCE token store & single-use ticket exchange',
+      lastSummary: '[handoff] Implemented PKCE verifier & HttpOnly cookie exchange in `src/broker/web-auth.ts`',
+      profile: profiles.claude,
+    },
+    gemini: {
+      id: 'gemini',
+      status: 'busy',
+      updatedAt: ts(62),
+      claimedFiles: ['src/web/mission-control.ts', 'src/cli/index.ts', 'tests/integration.test.ts'],
+      claimNote: 'Surface login flow, CLI launcher, and isolated E2E verification',
+      lastSummary: '[status] Wired `dev-squad web` launcher & 401 lock overlay; running E2E suite',
+      profile: profiles.gemini,
+    },
+  },
+  relay: {
+    enabled: true,
+    hopCount: 2,
+    maxHops: 4,
+    conserveClaude: false,
+  },
+  queuedPrompts: [
+    {
+      id: 'q_81c4e9a2',
+      agent: 'gemini',
+      text: 'Verify 401 reconnect recovery in src/web/mission-control.ts once tests finish',
+      createdAt: ts(64),
+      reason: 'waiting for its current turn to end',
+    },
+  ],
+  recentMessages: [
+    {
+      id: 'msg_01',
+      ts: ts(5),
+      from: 'user',
+      to: 'both',
+      kind: 'user_prompt',
+      summary: '/split Add single-use OAuth2 PKCE ticket login & authenticated Flight Deck SSE',
+      body: '/split Add single-use OAuth2 PKCE ticket login & authenticated Flight Deck SSE',
+      hop: 0,
+      wakeDispatched: true,
+    },
+    {
+      id: 'msg_02',
+      ts: ts(38),
+      from: 'claude',
+      to: 'gemini',
+      kind: 'handoff',
+      summary: 'Core ticket login & 0600 launcher ready in `src/broker/web-auth.ts`',
+      body: 'Landed single-use 5m tickets (`GET /web/login-url` over Unix socket) and `HttpOnly; SameSite=Strict` cookie exchange on `/login`. Passing `launcherPath` keeps secrets out of `ps` args. All 19 unit tests pass.',
+      filesChanged: ['src/broker/web-auth.ts', 'src/broker/server.ts', 'tests/auth.test.ts'],
+      hop: 1,
+      wakeDispatched: true,
+    },
+    {
+      id: 'msg_03',
+      ts: ts(59),
+      from: 'gemini',
+      to: 'claude',
+      kind: 'status',
+      summary: 'Wired `dev-squad web`, 401 lock modal, and running E2E suite',
+      body: 'Connected `openLocalLauncher(launcherPath)` in `src/cli/index.ts` and added the 401 Signed-Out overlay in `src/web/mission-control.ts`. Running `npm test` across isolated tmux panes now.',
+      filesChanged: ['src/cli/index.ts', 'src/web/mission-control.ts', 'tests/integration.test.ts'],
+      hop: 2,
+      wakeDispatched: true,
+    },
+  ],
+  board: [
+    {
+      id: 'brd_1',
+      ts: ts(5),
+      updatedAt: ts(5),
+      author: 'user',
+      kind: 'task',
+      title: 'Parallel Split: Single-use ticket login & authenticated SSE',
+      detail: 'Core (Claude) builds ticket/cookie auth & Unix-socket minting; Surface (Gemini) wires CLI launcher, 401 lock UI, and E2E tests.',
+      status: 'open',
+      owner: 'both',
+    },
+    {
+      id: 'brd_2',
+      ts: ts(22),
+      updatedAt: ts(38),
+      author: 'claude',
+      kind: 'contract',
+      title: 'GET /web/login-url -> { url, expiresAt, launcherPath }',
+      detail: 'Unix-socket only. `/login?ticket=...` sets `HttpOnly; SameSite=Strict` cookie and serves a 200 meta-refresh page to `/`. Expired or reused tickets return 401.',
+      status: 'agreed',
+      owner: 'both',
+      files: ['src/broker/web-auth.ts', 'src/broker/server.ts'],
+    },
+    {
+      id: 'brd_3',
+      ts: ts(54),
+      updatedAt: ts(54),
+      author: 'gemini',
+      kind: 'finding',
+      title: 'Zero scope collisions across 6 modified modules',
+      detail: 'Verified `0600` mode on `open-dashboard.html`, Host/Origin CSRF rejection, and single-use ticket invalidation.',
+      status: 'done',
+      owner: 'gemini',
+    },
+  ],
+  radar: {
+    scannedAt: ts(65),
+    isGitRepo: true,
+    branch: 'feat/web-auth',
+    dirtyFiles: [
+      { path: 'src/broker/web-auth.ts', gitCode: ' A', claimedBy: ['claude'], state: 'claimed' },
+      { path: 'src/web/mission-control.ts', gitCode: ' M', claimedBy: ['gemini'], state: 'claimed' },
+      { path: 'README.md', gitCode: ' M', claimedBy: [], state: 'unclaimed' },
+    ],
+    claimConflicts: [],
+    undeclaredEdits: ['README.md'],
+    diffStat: {
+      filesChanged: 3,
+      insertions: 308,
+      deletions: 28,
+      summaryLine: '3 files changed, 308 insertions(+), 28 deletions(-)',
+    },
+  },
+};
+
+const A = {
+  r: '\x1b[0m',
+  b: '\x1b[1m',
+  d: '\x1b[2m',
+  amber: '\x1b[38;5;215m',
+  cyan: '\x1b[38;5;80m',
+  mint: '\x1b[38;5;86m',
+  green: '\x1b[38;5;78m',
+  yellow: '\x1b[38;5;221m',
+  sky: '\x1b[38;5;117m',
+  gold: '\x1b[38;5;222m',
+  white: '\x1b[38;5;255m',
+  gray: '\x1b[38;5;247m',
+  muted: '\x1b[38;5;242m',
+};
+
+const claudePaneLines = [
+  `${A.amber}${A.b} ✻ Claude Code${A.r} ${A.muted}v2.1 · ~/acme-api (feat/web-auth)${A.r}`,
+  `${A.muted} ────────────────────────────────────────────────────────────────────${A.r}`,
+  `${A.gray} ❯ [PLAYBOOK /split — CORE & LOGIC ROLE (Claude)]${A.r}`,
+  `${A.gray}   Feature Goal: Add single-use OAuth2 PKCE ticket login & auth SSE${A.r}`,
+  '',
+  `${A.amber} ●${A.r} ${A.white}dev-squad - claim_scope${A.r}${A.muted}(files: ["src/auth", "src/broker/web-auth.ts"])${A.r}`,
+  `${A.muted}   ⎿  Scope claimed cleanly with zero peer conflicts.${A.r}`,
+  '',
+  `${A.amber} ●${A.r} ${A.white}dev-squad - squad_board${A.r}${A.muted}(action: "upsert", kind: "contract")${A.r}`,
+  `${A.muted}   ⎿  Posted brd_2: GET /web/login-url -> { url, launcherPath }${A.r}`,
+  '',
+  `${A.green} ●${A.r} ${A.white}Write${A.r}${A.muted}(src/broker/web-auth.ts)${A.r}  ${A.green}+115 lines${A.r}`,
+  `${A.green} ●${A.r} ${A.white}Update${A.r}${A.muted}(src/broker/server.ts)${A.r}   ${A.green}+48${A.r} ${A.muted}/${A.r} ${A.yellow}-6${A.r}`,
+  `${A.green} ●${A.r} ${A.white}Bash${A.r}${A.muted}(npm run typecheck && node --test dist/tests/core.test.js)${A.r}`,
+  `${A.muted}   ⎿  ✔ 19/19 core tests passing (2.8s)${A.r}`,
+  '',
+  `${A.amber} ●${A.r} ${A.white}dev-squad - peer_send${A.r}${A.muted}(to: "gemini", kind: "handoff")${A.r}`,
+  `${A.muted}   ⎿  Peer "gemini" woken automatically (hop 1/4).${A.r}`,
+  '',
+  `${A.white} ● Done.${A.r} ${A.gray}Core auth & Unix-socket login minting are tested and handed off.${A.r}`,
+  `${A.muted} ────────────────────────────────────────────────────────────────────${A.r}`,
+  `${A.amber} ❯${A.r} `,
+  `${A.muted} ────────────────────────────────────────────────────────────────────${A.r}`,
+  `${A.muted}   ⏵⏵ auto mode on (shift+tab to cycle)            ${A.green}● IDLE${A.r}`,
+];
+
+const agyPaneLines = [
+  `${A.cyan}${A.b} ◆ Antigravity${A.r} ${A.muted}CLI · ~/acme-api (feat/web-auth)${A.r}`,
+  `${A.muted} ────────────────────────────────────────────────────────────────────${A.r}`,
+  `${A.cyan} ▸ [dev-squad relay 1/4]${A.r} ${A.gray}Claude sent handoff: "Core ticket login ready"${A.r}`,
+  '',
+  `${A.cyan} ●${A.r} ${A.white}dev-squad - peer_inbox${A.r}${A.muted}(unreadOnly: true)${A.r}`,
+  `${A.muted}   ⎿  1 unread handoff from claude (3 files changed)${A.r}`,
+  `${A.cyan} ●${A.r} ${A.white}dev-squad - claim_scope${A.r}${A.muted}(files: ["src/web", "src/cli", "tests"])${A.r}`,
+  `${A.muted}   ⎿  Scope claimed cleanly with zero peer conflicts.${A.r}`,
+  `${A.cyan} ●${A.r} ${A.white}dev-squad - squad_board${A.r}${A.muted}(action: "list")${A.r}`,
+  `${A.muted}   ⎿  Read contract brd_2 (GET /web/login-url + SameSite=Strict cookie)${A.r}`,
+  '',
+  `${A.green} ●${A.r} ${A.white}Edit${A.r}${A.muted}(src/cli/index.ts)${A.r}           ${A.green}+62${A.r} ${A.muted}/${A.r} ${A.yellow}-8${A.r}`,
+  `${A.green} ●${A.r} ${A.white}Edit${A.r}${A.muted}(src/web/mission-control.ts)${A.r} ${A.green}+193${A.r} ${A.muted}/${A.r} ${A.yellow}-20${A.r}`,
+  `${A.cyan} ●${A.r} ${A.white}dev-squad - peer_send${A.r}${A.muted}(to: "claude", kind: "status")${A.r}`,
+  `${A.muted}   ⎿  Delivered status update (hop 2/4).${A.r}`,
+  '',
+  `${A.yellow} ⠏${A.r} ${A.white}Running isolated tmux E2E verification...${A.r}`,
+  `${A.muted}   ✔ single-use ticket login & 0600 launcher${A.r}`,
+  `${A.muted}   ✔ unauthenticated GET/POST rejected (401)${A.r}`,
+  `${A.muted}   ▸ busy-agent prompt queue + auto-flush on /idle${A.r}`,
+  `${A.muted} ────────────────────────────────────────────────────────────────────${A.r}`,
+  `${A.cyan} >${A.r} `,
+  `${A.muted} ────────────────────────────────────────────────────────────────────${A.r}`,
+  `${A.muted}   esc to cancel · mcp:dev-squad                  ${A.yellow}◉ BUSY${A.r}`,
+];
+
+const cockpitCols = 148;
+const cockpitRows = 16;
+const composerInput = '/review @claude feat/web-auth src/broker/web-auth.ts';
+const cockpitFrame = renderCockpitFrame({
+  snapshot,
+  target: 'both',
+  inputBuffer: composerInput,
+  cursorIndex: Array.from(composerInput).length,
+  scrollOffset: 0,
+  statusFlash: 'Queued follow-up for @gemini (currently busy · /queue send or /queue cancel).',
+  cols: cockpitCols,
+  rows: cockpitRows,
 });
 
-const tmux = new TmuxController(launched.tmuxSessionName, tmuxSocketName);
+const leftHtml = ansiLinesToHtml(claudePaneLines.join('\n'), 24, 73);
+const rightHtml = ansiLinesToHtml(agyPaneLines.join('\n'), 24, 73);
+const cockpitHtml = ansiLinesToHtml(cockpitFrame.ansi, cockpitRows, cockpitCols);
+
+// Render the real Flight Deck HTML to a temporary file for deterministic offline headless capture
+// (stubs EventSource so `SSE LIVE` renders cleanly without keeping Firefox's network load open).
+const webHtmlBase = renderMissionControlHtml(snapshot);
+const harnessHead = `<script>
+window.EventSource = class {
+  constructor() {
+    setTimeout(() => { if (typeof this.onopen === 'function') this.onopen(); }, 0);
+  }
+  addEventListener() {}
+  close() {}
+};
+</script>`;
+const prefillSnippet = `<script>
+window.addEventListener('DOMContentLoaded', () => {
+  const inp = document.getElementById('prompt-input');
+  if (inp) {
+    inp.value = '/review @claude feat/web-auth src/broker/web-auth.ts';
+    inp.dispatchEvent(new Event('input'));
+  }
+});
+</script>`;
+const webHtml = webHtmlBase
+  .replace('<head>', `<head>\n${harnessHead}`)
+  .replace('</body>', `${prefillSnippet}\n</body>`);
+const webHtmlPath = path.join(tmpWork, 'flight-deck.html');
+fs.writeFileSync(webHtmlPath, webHtml);
 
 try {
-  // Resize window to crisp 148x40 for proportional screenshot
-  execFileSync(
-    'tmux',
-    ['-L', tmuxSocketName, 'resize-window', '-t', launched.tmuxSessionName, '-x', '148', '-y', '39'],
-    { env: tmuxEnv },
-  );
-
-  // Wait for both simulated agents to become idle
-  for (let i = 0; i < 40; i++) {
-    const snap = await brokerRequest(launched.socketPath, 'GET', '/snapshot');
-    if (snap.agents.claude.status === 'idle' && snap.agents.gemini.status === 'idle') break;
-    await sleep(100);
-  }
-
-  // Sign in via a single-use ticket from the Unix socket and capture session cookie
-  const apiLogin = await brokerRequest(launched.socketPath, 'GET', '/web/login-url');
-  const loginRes = await fetch(apiLogin.url);
-  const rawSetCookie =
-    (typeof loginRes.headers.getSetCookie === 'function' && loginRes.headers.getSetCookie()[0]) ||
-    loginRes.headers.get('set-cookie') ||
-    '';
-  const sessionCookie = rawSetCookie.split(';')[0];
-
-  // Trigger real /split playbook via the live authenticated Web API -> runs real tmux pane wakeups + MCP calls + relay!
-  await fetch(`${launched.webUrl}/playbook`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Cookie: sessionCookie,
-    },
-    body: JSON.stringify({
-      playbook: 'split',
-      arg: 'Add streaming OAuth2 PKCE session broker & E2E verification',
-    }),
-  });
-
-  // Wait for bidirectional auto-relay round-trip to settle
-  for (let i = 0; i < 50; i++) {
-    await sleep(120);
-    const snap = await brokerRequest(launched.socketPath, 'GET', '/snapshot');
-    const hasHandoff = snap.recentMessages.some((m) => m.from === 'claude' && m.kind === 'handoff');
-    const hasReply = snap.recentMessages.some((m) => m.from === 'gemini' && m.kind === 'status');
-    if (hasHandoff && hasReply && snap.agents.claude.status === 'idle' && snap.agents.gemini.status === 'idle') {
-      break;
-    }
-  }
-
-  // Add one realistic architectural finding onto the Blackboard
-  await brokerRequest(launched.socketPath, 'POST', '/board', {
-    author: 'gemini',
-    kind: 'finding',
-    title: 'Zero scope collisions across 26 modules',
-    detail: 'Verified Unix socket <108B invariant and fail-open 1500ms hook timeout.',
-    status: 'agreed',
-    owner: 'gemini',
-  });
-
-  // Type an in-progress command into the real Cockpit pane without pressing Enter so users see the live prompt!
-  const panesRaw = execFileSync(
-    'tmux',
-    [
-      '-L',
-      tmuxSocketName,
-      'list-panes',
-      '-t',
-      launched.tmuxSessionName,
-      '-F',
-      '#{pane_id}\t#{pane_width}\t#{pane_height}\t#{pane_active}\t#{pane_title}',
-    ],
-    { encoding: 'utf8', env: tmuxEnv },
-  ).trim();
-
-  const paneInfos = panesRaw.split('\n').map((line) => {
-    const [id, w, h, active, title] = line.split('\t');
-    return { id, width: Number(w), height: Number(h), active: active === '1', title };
-  });
-
-  const cockpitPane = paneInfos[2];
-  execFileSync(
-    'tmux',
-    ['-L', tmuxSocketName, 'send-keys', '-t', cockpitPane.id, '-l', '/duel Event-driven Unix socket SSE vs polling'],
-    { env: tmuxEnv },
-  );
-  await sleep(180);
-
-  // 1. Capture REAL Flight Deck Web Mission Control screenshot using a fresh browser sign-in ticket
-  const browserLogin = await brokerRequest(launched.socketPath, 'GET', '/web/login-url');
+  // 1. Capture REAL Flight Deck Web Mission Control screenshot
   const ffHome1 = path.join(tmpWork, 'ff1');
   fs.mkdirSync(ffHome1, { recursive: true });
   const webShotPath = path.join(assetsDir, 'web-flight-deck.png');
   execFileSync(
     'firefox',
-    ['--headless', '--window-size=1440,900', '--screenshot', webShotPath, browserLogin.url],
-    { env: { ...process.env, HOME: ffHome1 }, stdio: 'ignore' },
+    ['--headless', '--window-size=1440,940', '--screenshot', webShotPath, `file://${webHtmlPath}`],
+    { env: { ...process.env, HOME: ffHome1 }, stdio: 'ignore', timeout: 25_000 },
   );
 
-  // 2. Capture REAL ANSI buffers from all 3 live tmux panes
-  const capturePane = (pane) =>
-    execFileSync(
-      'tmux',
-      ['-L', tmuxSocketName, 'capture-pane', '-e', '-N', '-p', '-t', pane.id],
-      { encoding: 'utf8', env: tmuxEnv },
-    );
-
-  const leftAnsi = capturePane(paneInfos[0]);
-  const rightAnsi = capturePane(paneInfos[1]);
-  const cockpitAnsi = capturePane(paneInfos[2]);
-
-  const leftHtml = ansiLinesToHtml(leftAnsi, paneInfos[0].height, paneInfos[0].width);
-  const rightHtml = ansiLinesToHtml(rightAnsi, paneInfos[1].height, paneInfos[1].width);
-  const cockpitHtml = ansiLinesToHtml(cockpitAnsi, paneInfos[2].height, paneInfos[2].width);
-
+  // 2. Capture 3-pane tmux workspace screenshot (real Cockpit ANSI renderer + Claude Code & AGY panes)
   const terminalHtml = `<!doctype html>
 <html>
 <head>
@@ -374,25 +519,25 @@ try {
   <div class="window" id="win">
     <div class="titlebar">
       <div class="dots"><span class="dot r"></span><span class="dot y"></span><span class="dot g"></span></div>
-      <div>tmux · ${escHtml(launched.tmuxSessionName)} — ~/Documents/dev-squad</div>
+      <div>tmux · ${escHtml(snapshot.tmuxSessionName)} — ~/acme-api</div>
       <div style="width:44px"></div>
     </div>
     <div class="tmux-statusbar">
-      <div><strong style="color:#4fd1c5">DEV-SQUAD</strong> <span style="color:#6d7888">│</span> [${escHtml(launched.tmuxSessionName)}] 0:node*</div>
+      <div><strong style="color:#4fd1c5">DEV-SQUAD</strong> <span style="color:#6d7888">│</span> [${escHtml(snapshot.tmuxSessionName)}] 0:claude*</div>
       <div style="color:#6d7888">Click any pane · Drag borders · /quit to exit</div>
     </div>
     <div class="top-grid">
       <div class="pane left">
-        <div class="pane-header">${escHtml(paneInfos[0].title)}</div>
+        <div class="pane-header">[CLAUDE] Claude — Core, Backend &amp; Domain Logic</div>
         <div class="pane-body">${leftHtml}</div>
       </div>
       <div class="pane right">
-        <div class="pane-header">${escHtml(paneInfos[1].title)}</div>
+        <div class="pane-header">[AGY] Gemini — Surface, Tooling &amp; Verification</div>
         <div class="pane-body">${rightHtml}</div>
       </div>
     </div>
     <div class="pane bottom">
-      <div class="pane-header active">${escHtml(paneInfos[2].title)} (active)</div>
+      <div class="pane-header active">DEV-SQUAD COCKPIT · CLAUDE+AGY (active)</div>
       <div class="pane-body">${cockpitHtml}</div>
     </div>
   </div>
@@ -410,10 +555,9 @@ try {
   execFileSync(
     'firefox',
     ['--headless', '--window-size=1500,980', '--screenshot', rawTmuxPng, `file://${termHtmlPath}`],
-    { env: { ...process.env, HOME: ffHome2 }, stdio: 'ignore' },
+    { env: { ...process.env, HOME: ffHome2 }, stdio: 'ignore', timeout: 25_000 },
   );
 
-  // Trim excess outer canvas around the terminal window leaving a clean 18px dark margin
   execFileSync('magick', [
     rawTmuxPng,
     '-fuzz',
@@ -427,11 +571,9 @@ try {
     finalTmuxPng,
   ]);
 
-  console.log('✓ Captured real screenshots:');
+  console.log('✓ Captured screenshots:');
   console.log('  1.', finalTmuxPng);
   console.log('  2.', webShotPath);
 } finally {
-  tmux.killSession();
-  tmux.killServerIfIsolated();
   fs.rmSync(tmpWork, { recursive: true, force: true });
 }

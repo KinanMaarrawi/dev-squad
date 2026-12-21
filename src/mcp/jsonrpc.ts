@@ -20,6 +20,9 @@ export interface JsonRpcResponse {
 
 export type FramingMode = 'ndjson' | 'content-length';
 
+const CONTENT_LENGTH_PREFIX = 'content-length:';
+const MAX_BUFFER_BYTES = 8 * 1024 * 1024; // 8 MiB safety cap
+
 export class JsonRpcStdioTransport {
   private readonly input: NodeJS.ReadableStream;
   private readonly output: NodeJS.WritableStream;
@@ -47,6 +50,18 @@ export class JsonRpcStdioTransport {
   start(): void {
     this.input.on('data', (chunk: Buffer | string) => {
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, 'utf8');
+      if (this.buffer.length + buf.length > MAX_BUFFER_BYTES) {
+        this.buffer = Buffer.alloc(0);
+        this.send({
+          jsonrpc: '2.0',
+          id: null,
+          error: {
+            code: -32600,
+            message: 'Message exceeds maximum transport buffer size',
+          },
+        });
+        return;
+      }
       this.buffer = Buffer.concat([this.buffer, buf]);
       this.drainBuffer();
     });
@@ -98,11 +113,21 @@ export class JsonRpcStdioTransport {
         this.buffer = this.buffer.subarray(firstNonWs);
       }
 
-      const startsWithHeader = this.buffer
-        .subarray(0, Math.min(20, this.buffer.length))
+      const headAscii = this.buffer
+        .subarray(0, Math.min(CONTENT_LENGTH_PREFIX.length, this.buffer.length))
         .toString('ascii')
-        .toLowerCase()
-        .startsWith('content-length:');
+        .toLowerCase();
+
+      // If a Content-Length header arrived fragmented across small chunks (e.g. "Content-"),
+      // wait for more bytes before deciding between Content-Length and NDJSON framing.
+      if (
+        this.buffer.length < CONTENT_LENGTH_PREFIX.length &&
+        CONTENT_LENGTH_PREFIX.startsWith(headAscii)
+      ) {
+        return;
+      }
+
+      const startsWithHeader = headAscii === CONTENT_LENGTH_PREFIX;
 
       if (startsWithHeader) {
         if (!this.framingMode) {
@@ -135,6 +160,19 @@ export class JsonRpcStdioTransport {
         }
 
         const contentLength = Number(match[1]);
+        if (!Number.isSafeInteger(contentLength) || contentLength > MAX_BUFFER_BYTES) {
+          this.buffer = Buffer.alloc(0);
+          this.send({
+            jsonrpc: '2.0',
+            id: null,
+            error: {
+              code: -32600,
+              message: 'Invalid or oversized Content-Length header',
+            },
+          });
+          return;
+        }
+
         const bodyStart = headerEnd + sepLen;
         const bodyEnd = bodyStart + contentLength;
         if (this.buffer.length < bodyEnd) {

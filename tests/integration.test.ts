@@ -273,6 +273,21 @@ describe('dev-squad E2E integration: isolated tmux -L 3-pane workspace, Web Flig
       assert.equal(resumedSnap.relay.maxHops, 6);
 
       await handleCockpitInput('/board Auth Schema :: JWT + refresh rotation', cmdCtx);
+      const badBoardOut = await handleCockpitInput('/board :: missing title', cmdCtx);
+      assert.equal(badBoardOut.flash, 'Usage: /board Title :: Detail');
+      const partialBothOut = await handleCockpitInput('Ship release', {
+        ...cmdCtx,
+        currentTarget: 'both',
+        dispatchPrompt: async () => ({
+          delivered: true,
+          queued: ['gemini'],
+          reason: 'waiting for its current turn to end',
+        }),
+      });
+      assert.ok(
+        partialBothOut.flash.includes('Dispatched to @claude; queued for @gemini'),
+        `Expected partial @both flash, got: ${partialBothOut.flash}`,
+      );
       const boardReaderOut = await handleCockpitInput('/board 1', cmdCtx);
       assert.ok(boardReaderOut.openReader?.title.includes('Blackboard #1'));
       const msgReaderOut = await handleCockpitInput('/msg 1', cmdCtx);
@@ -650,6 +665,13 @@ describe('dev-squad E2E integration: isolated tmux -L 3-pane workspace, Web Flig
       'Expected Web <title> to HTML-escape sessionId',
     );
     assert.ok(webHtml.includes('&lt;/title&gt;&lt;script&gt;'));
+    assert.ok(webHtml.includes('looksLikePathClient'));
+    const scriptMatch = webHtml.match(/<script>([\s\S]*?)<\/script>/);
+    assert.ok(scriptMatch?.[1], 'Expected inline <script> block in Web Flight Deck');
+    assert.doesNotThrow(
+      () => new Function(scriptMatch[1]!),
+      'Embedded Web Flight Deck <script> must parse cleanly as valid JavaScript',
+    );
 
     // Verify waiting & limited agent statuses + /baton suggestion + multi-line wrapping + command highlighting + Ctrl+Backspace & Reader!
     snap.agents.claude.status = 'limited';
@@ -734,11 +756,14 @@ describe('dev-squad E2E integration: isolated tmux -L 3-pane workspace, Web Flig
     applyRawKeystrokeChunk(ed, '\x1b\x7f', { onSubmit: () => {}, onQuit: () => {} });
     assert.equal(ed.inputBuffer, '/split ');
 
-    // Full-pane Scrollable Reader modal: PgDn scrolls, Esc closes without losing inputBuffer
+    // Verify Reader scroll clamping & wrapped multi-word inline backtick code never leaves orphaned backticks
     ed.reader = {
       title: 'Packet #1',
       subtitle: 'Handoff',
-      body: Array.from({ length: 30 }, (_, i) => `Line ${i + 1}: contract detail`).join('\n'),
+      body: [
+        'Configured `HttpOnly; SameSite=Strict` cookie exchange across multiple wrapped words.',
+        ...Array.from({ length: 29 }, (_, i) => `Line ${i + 2}: contract detail`),
+      ].join('\n'),
       scrollTop: 0,
     };
     const readerFrame = renderCockpitFrame({
@@ -748,12 +773,34 @@ describe('dev-squad E2E integration: isolated tmux -L 3-pane workspace, Web Flig
       cursorIndex: ed.cursorIndex,
       scrollOffset: 0,
       reader: ed.reader,
+      cols: 48,
+      rows: 12,
+    });
+    const readerPlain = stripAnsi(readerFrame.ansi);
+    assert.ok(readerPlain.includes('◆ READER'));
+    assert.equal(
+      readerPlain.includes('`'),
+      false,
+      'Wrapped multi-word backtick code span must not leave orphaned backtick characters',
+    );
+    applyRawKeystrokeChunk(ed, '\x1b[6~', { onSubmit: () => {}, onQuit: () => {}, pageRows: 12 });
+    assert.ok(ed.reader.scrollTop > 0, 'Expected PageDown to scroll Reader');
+    // Pressing End jumps to bottom and renderCockpitFrame clamps scrollTop so Up scrolls immediately
+    applyRawKeystrokeChunk(ed, '\x1b[F', { onSubmit: () => {}, onQuit: () => {}, pageRows: 12 });
+    const bottomFrame = renderCockpitFrame({
+      snapshot: snap,
+      target: ed.target,
+      inputBuffer: ed.inputBuffer,
+      cursorIndex: ed.cursorIndex,
+      scrollOffset: 0,
+      reader: ed.reader,
       cols: 100,
       rows: 12,
     });
-    assert.ok(stripAnsi(readerFrame.ansi).includes('◆ READER'));
-    applyRawKeystrokeChunk(ed, '\x1b[6~', { onSubmit: () => {}, onQuit: () => {}, pageRows: 12 });
-    assert.ok(ed.reader.scrollTop > 0, 'Expected PageDown to scroll Reader');
+    assert.equal(bottomFrame.clampedReaderScrollTop, 21, 'Expected scrollTop clamped to exact maxScroll (30 - 9)');
+    ed.reader.scrollTop = bottomFrame.clampedReaderScrollTop!;
+    applyRawKeystrokeChunk(ed, '\x1b[A', { onSubmit: () => {}, onQuit: () => {}, pageRows: 12 });
+    assert.equal(ed.reader.scrollTop, 20, 'Expected Up after End to scroll up immediately');
     applyRawKeystrokeChunk(ed, '\x1b', { onSubmit: () => {}, onQuit: () => {} });
     assert.equal(ed.reader, undefined, 'Expected Esc to close Reader');
     assert.equal(ed.inputBuffer, '/split ', 'Expected input buffer preserved after closing Reader');

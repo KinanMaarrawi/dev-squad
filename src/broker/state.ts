@@ -36,7 +36,10 @@ export interface SessionStoreOptions {
   relayEnabled?: boolean;
   conserveClaude?: boolean;
   webUrl?: string;
+  maxRetainedMessages?: number;
 }
+
+const DEFAULT_MAX_RETAINED_MESSAGES = 500;
 
 interface PersistedSessionFile {
   sessionId: string;
@@ -75,6 +78,8 @@ export class SessionStateStore {
 
   private readonly sessionJsonPath: string;
   private readonly messagesJsonlPath: string;
+  private readonly maxRetainedMessages: number;
+  private tmpSeq = 0;
   private agents: Record<AgentId, AgentState>;
   private relay: RelayState;
   private messages: PeerMessage[] = [];
@@ -88,6 +93,10 @@ export class SessionStateStore {
     this.tmuxSessionName = options.tmuxSessionName;
     this.lineup = options.lineup ?? 'claude+agy';
     this.webUrl = options.webUrl;
+    this.maxRetainedMessages = Math.max(
+      10,
+      options.maxRetainedMessages ?? DEFAULT_MAX_RETAINED_MESSAGES,
+    );
     this.sessionDir = getSessionDir(this.sessionId);
     fs.mkdirSync(this.sessionDir, { recursive: true, mode: 0o700 });
 
@@ -315,8 +324,7 @@ export class SessionStateStore {
     this.agents[input.from].lastSummary = `[${input.kind}] ${input.summary}`;
     this.agents[input.from].updatedAt = msg.ts;
 
-    this.messages.push(msg);
-    this.appendMessageJsonl(msg);
+    this.recordMessage(msg);
     this.persistSessionFile();
     return structuredClone(msg);
   }
@@ -348,8 +356,7 @@ export class SessionStateStore {
       wakeDispatched: true,
     };
 
-    this.messages.push(msg);
-    this.appendMessageJsonl(msg);
+    this.recordMessage(msg);
     this.persistSessionFile();
 
     return {
@@ -374,8 +381,7 @@ export class SessionStateStore {
       hop: this.relay.hopCount,
       wakeDispatched: true,
     };
-    this.messages.push(msg);
-    this.appendMessageJsonl(msg);
+    this.recordMessage(msg);
     return structuredClone(msg);
   }
 
@@ -516,6 +522,16 @@ export class SessionStateStore {
     return structuredClone(item);
   }
 
+  private recordMessage(msg: PeerMessage): void {
+    this.messages.push(msg);
+    if (this.messages.length > this.maxRetainedMessages) {
+      this.messages.splice(0, this.messages.length - this.maxRetainedMessages);
+      this.rewriteMessagesJsonl();
+    } else {
+      this.appendMessageJsonl(msg);
+    }
+  }
+
   private persistSessionFile(): void {
     const payload: PersistedSessionFile = {
       sessionId: this.sessionId,
@@ -528,7 +544,7 @@ export class SessionStateStore {
       relay: this.relay,
       board: this.board,
     };
-    const tmpPath = `${this.sessionJsonPath}.tmp.${process.pid}.${Date.now()}`;
+    const tmpPath = `${this.sessionJsonPath}.tmp.${process.pid}.${++this.tmpSeq}`;
     fs.writeFileSync(tmpPath, `${JSON.stringify(payload, null, 2)}\n`, {
       mode: 0o600,
     });
@@ -542,7 +558,7 @@ export class SessionStateStore {
   }
 
   private rewriteMessagesJsonl(): void {
-    const tmpPath = `${this.messagesJsonlPath}.tmp.${process.pid}.${Date.now()}`;
+    const tmpPath = `${this.messagesJsonlPath}.tmp.${process.pid}.${++this.tmpSeq}`;
     const content =
       this.messages.length > 0
         ? `${this.messages.map((m) => JSON.stringify(m)).join('\n')}\n`

@@ -1143,7 +1143,22 @@ export function renderMissionControlHtml(initialSnapshot: SessionSnapshot): stri
     }
 
     const TARGET_RE = /^@(both|all|claude|alpha|gemini|agy|omega)$/i;
-    const PATH_RE = /^(?:\\.{1,2}\\/|~\\/|\\/[a-zA-Z0-9._-]+\\/|[a-zA-Z0-9._-]+\\/[a-zA-Z0-9._/-]*|[a-zA-Z0-9._-]+\\.(?:ts|tsx|js|mjs|cjs|json|md|yml|yaml|sh|css|html|py|rs|go|toml))$/;
+    const TARGET_COMMANDS = new Set(['review', 'baton']);
+    const FILE_NAME_RE = /^[\\w.@-]*\\w\\.(?:[cm]?[jt]sx?|json|md|py|go|rs|rb|java|css|html|sh|ya?ml|toml|sql|txt)$/i;
+    const TOP_FOLDERS_RE = /^(?:src|lib|tests?|scripts?|docs?|apps?|packages|dist|bin|public)$/;
+
+    function looksLikePathClient(word) {
+      const bare = word.replace(/^[\`'"(]+|[\`'"),.;:!?]+$/g, '').replace(/:\\d+(?::\\d+)?$/, '');
+      if (!bare.includes('/')) return FILE_NAME_RE.test(bare);
+      if (!/^[\\w.@~*[\\]/-]+$/.test(bare)) return false;
+      const parts = bare.split('/');
+      return (
+        /^(?:~|\\.{1,2})?\\//.test(bare) ||
+        FILE_NAME_RE.test(parts[parts.length - 1] || '') ||
+        TOP_FOLDERS_RE.test(parts[0] || '') ||
+        (parts.length > 2 && !parts.every((p) => /^\\d*$/.test(p)))
+      );
+    }
 
     // Client-side mirror of src/shared/commands.ts tokenizeInput (joined token texts === raw)
     function tokenizeInputClient(raw) {
@@ -1151,37 +1166,30 @@ export function renderMissionControlHtml(initialSnapshot: SessionSnapshot): stri
       const parts = raw.match(/\\s+|\\S+/g) || [];
       const tokens = [];
       let nonWsIndex = 0;
-      let firstWasCommand = false;
+      let commandSpec = null;
 
       for (const part of parts) {
+        const restKind = commandSpec ? 'arg' : 'text';
         if (/^\\s+$/.test(part)) {
-          tokens.push({ text: part, kind: 'text' });
+          tokens.push({ text: part, kind: restKind });
           continue;
         }
-        if (nonWsIndex === 0 && part.startsWith('/') && part.length > 1 && !part.slice(1).includes('/')) {
-          const spec = findCommandSpec(part.slice(1));
+        if (nonWsIndex === 0 && part.startsWith('/') && !part.slice(1).includes('/')) {
+          commandSpec = part.length > 1 ? findCommandSpec(part.slice(1)) : null;
           const typing = raw.trimStart() === part && getMatchingCommands(part.slice(1)).length > 0;
-          firstWasCommand = Boolean(spec);
-          tokens.push({ text: part, kind: (spec || typing) ? 'command' : 'unknown-command' });
+          tokens.push({ text: part, kind: (commandSpec || typing) ? 'command' : 'unknown-command' });
           nonWsIndex++;
           continue;
         }
-        if (TARGET_RE.test(part)) {
+        if (
+          TARGET_RE.test(part) &&
+          (nonWsIndex === 0 || (nonWsIndex === 1 && commandSpec && TARGET_COMMANDS.has(commandSpec.name)))
+        ) {
           tokens.push({ text: part, kind: 'target' });
           nonWsIndex++;
           continue;
         }
-        if (PATH_RE.test(part)) {
-          tokens.push({ text: part, kind: 'path' });
-          nonWsIndex++;
-          continue;
-        }
-        if ((firstWasCommand && nonWsIndex >= 1) || part.startsWith('--') || part === '::') {
-          tokens.push({ text: part, kind: firstWasCommand || part.startsWith('--') || part === '::' ? 'arg' : 'text' });
-          nonWsIndex++;
-          continue;
-        }
-        tokens.push({ text: part, kind: 'text' });
+        tokens.push({ text: part, kind: looksLikePathClient(part) ? 'path' : restKind });
         nonWsIndex++;
       }
       return tokens;
@@ -1235,7 +1243,7 @@ export function renderMissionControlHtml(initialSnapshot: SessionSnapshot): stri
             if (TARGET_RE.test(stripped)) {
               return esc(lead) + '<span class="' + targetTokenClass(stripped) + '">' + esc(stripped) + '</span>' + esc(trail);
             }
-            if (PATH_RE.test(stripped) && (stripped.includes('/') || stripped.includes('.'))) {
+            if (looksLikePathClient(stripped)) {
               return esc(lead) + '<span class="tok-path">' + esc(stripped) + '</span>' + esc(trail);
             }
             void idx;
@@ -1535,7 +1543,8 @@ export function renderMissionControlHtml(initialSnapshot: SessionSnapshot): stri
         const boardNode = el('board-container');
         boardNode.innerHTML = board.length === 0
           ? '<div class="empty-state">No contracts, tasks, or duel findings posted yet</div>'
-          : board.slice().reverse().map((item) => {
+          : board.slice().reverse().map((item, revIdx) => {
+              const boardNum = board.length - revIdx;
               const authorLabel = actorName(item.author);
               let detailHtml = '';
               if (item.detail) {
@@ -1552,9 +1561,9 @@ export function renderMissionControlHtml(initialSnapshot: SessionSnapshot): stri
                 }
               }
               return (
-                '<div class="board-item">' +
+                '<div class="board-item" data-board-num="' + boardNum + '">' +
                   '<div class="radar-row-top">' +
-                    '<span style="font-weight:600;color:var(--ink-primary);">[' + esc(item.kind.toUpperCase()) + '] ' + formatRichDisplayHtml(item.title) + '</span>' +
+                    '<span style="font-weight:600;color:var(--ink-primary);"><span class="mono" style="color:var(--ink-muted);margin-right:4px;">#' + boardNum + '</span>[' + esc(item.kind.toUpperCase()) + '] ' + formatRichDisplayHtml(item.title) + '</span>' +
                     '<span class="pill">' + esc(item.status) + ' · ' + esc(authorLabel) + '</span>' +
                   '</div>' +
                   detailHtml +
@@ -1731,10 +1740,18 @@ export function renderMissionControlHtml(initialSnapshot: SessionSnapshot): stri
         return;
       }
       if (start === 0) return;
-      const before = val.slice(0, start);
-      const trimmed = before.replace(/(?:\\w+\\s*|[^\\w\\s]+\\s*|\\s+)$/, '');
-      textarea.value = trimmed + val.slice(start);
-      textarea.selectionStart = textarea.selectionEnd = trimmed.length;
+      const chars = Array.from(val.slice(0, start));
+      let i = chars.length;
+      while (i > 0 && /\\s/.test(chars[i - 1])) i--;
+      if (i > 0) {
+        const isWord = /[\\p{L}\\p{N}_]/u.test(chars[i - 1]);
+        while (i > 0 && !/\\s/.test(chars[i - 1]) && /[\\p{L}\\p{N}_]/u.test(chars[i - 1]) === isWord) {
+          i--;
+        }
+      }
+      const nextBefore = chars.slice(0, i).join('');
+      textarea.value = nextBefore + val.slice(start);
+      textarea.selectionStart = textarea.selectionEnd = nextBefore.length;
     }
 
     async function apiPost(path, body) {
@@ -1899,11 +1916,18 @@ export function renderMissionControlHtml(initialSnapshot: SessionSnapshot): stri
 
       if (cmd === 'idle' || cmd === 'reset') {
         const lower = arg.toLowerCase();
-        const slots = lower === 'claude' || lower === 'alpha'
-          ? ['claude']
-          : lower === 'gemini' || lower === 'agy' || lower === 'omega'
-            ? ['gemini']
-            : ['claude', 'gemini'];
+        const slots =
+          lower === 'claude' || lower === 'alpha' || lower === '@claude'
+            ? ['claude']
+            : lower === 'gemini' || lower === 'agy' || lower === 'omega' || lower === '@gemini'
+              ? ['gemini']
+              : !lower || lower === 'both' || lower === 'all' || lower === '@both'
+                ? ['claude', 'gemini']
+                : [];
+        if (slots.length === 0) {
+          showToast('Usage: /idle [claude|gemini|both]');
+          return false;
+        }
         for (const s of slots) {
           await apiPost('/agents/status', { agent: s, status: 'idle' });
         }
@@ -1913,13 +1937,22 @@ export function renderMissionControlHtml(initialSnapshot: SessionSnapshot): stri
 
       if (cmd === 'queue') {
         const queue = snapshot.queuedPrompts || [];
-        if (!arg || arg === 'list') {
+        if (!arg || arg.toLowerCase() === 'list') {
           showToast(queue.length === 0 ? 'Prompt queue is empty.' : (queue.length + ' prompt(s) queued — use queue strip above to Send Now or Cancel'));
           return true;
         }
         const qParts = arg.split(/\\s+/);
         const sub = qParts[0].toLowerCase();
         const ref = qParts[1] || '1';
+        if (sub === 'cancel' && ref.toLowerCase() === 'all') {
+          let count = 0;
+          for (const q of queue) {
+            const res = await apiPost('/queue/cancel', { id: q.id });
+            if (res && res.cancelled) count++;
+          }
+          showToast('Cancelled ' + count + ' queued prompt(s)');
+          return true;
+        }
         const idx = Number(ref.replace('#', '')) - 1;
         const item = queue.find((q) => q.id === ref) || queue[idx];
         if (!item) {
@@ -1936,18 +1969,40 @@ export function renderMissionControlHtml(initialSnapshot: SessionSnapshot): stri
           showToast('Cancelled queued prompt');
           return true;
         }
-        showToast('Usage: /queue [send|cancel] [#]');
+        showToast('Usage: /queue [send|cancel] [#|all]');
         return false;
       }
 
       if (cmd === 'board') {
-        if (!arg) {
-          showToast('Blackboard has ' + (snapshot.board || []).length + ' item(s). Add with /board Title :: Detail');
+        const board = snapshot.board || [];
+        if (!arg || arg.toLowerCase() === 'list') {
+          showToast('Blackboard has ' + board.length + ' item(s). Add with /board Title :: Detail');
+          return true;
+        }
+        if (!arg.includes('::') && /^#?\\d+$/.test(arg)) {
+          const num = Number(arg.replace('#', ''));
+          const item = board[num - 1];
+          if (!item) {
+            showToast('No Blackboard item #' + num + ' (total: ' + board.length + ')');
+            return false;
+          }
+          expandedBoardIds.add(item.id);
+          lastBoardSig = '';
+          render();
+          const card = document.querySelector('[data-board-num="' + num + '"]');
+          if (card && typeof card.scrollIntoView === 'function') {
+            card.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+          }
+          showToast('#' + num + ' [' + item.kind + '/' + item.status + '] ' + item.title);
           return true;
         }
         const parts = arg.split('::');
         const title = parts[0].trim();
         const detail = parts.slice(1).join('::').trim();
+        if (!title) {
+          showToast('Usage: /board Title :: Detail');
+          return false;
+        }
         await apiPost('/board', { author: 'user', kind: 'task', title, detail, status: 'open' });
         showToast('Added to Squad Blackboard: "' + title + '"');
         return true;
@@ -2026,10 +2081,15 @@ export function renderMissionControlHtml(initialSnapshot: SessionSnapshot): stri
         syncComposerOverlay();
 
         const deliv = resp && resp.delivery;
-        if (deliv && deliv.blocked === 'dialog') {
-          showToast('Queued for @' + parsed.target + ' (blocked on open pane dialog)');
-        } else if (deliv && Array.isArray(deliv.queued) && deliv.queued.length > 0) {
-          showToast('Queued for @' + deliv.queued.join(', @') + ' (will deliver when idle)');
+        if (deliv && Array.isArray(deliv.queued) && deliv.queued.length > 0) {
+          const why = deliv.blocked === 'dialog' ? 'blocked on open pane dialog' : 'will deliver when idle';
+          if (parsed.target === 'both' && deliv.queued.length === 1) {
+            const qSlot = deliv.queued[0];
+            const dSlot = qSlot === 'claude' ? 'gemini' : 'claude';
+            showToast('Dispatched to @' + dSlot + '; queued for @' + qSlot + ' (' + why + ')');
+          } else {
+            showToast('Queued for @' + deliv.queued.join(', @') + ' (' + why + ')');
+          }
         } else {
           showToast('Dispatched to @' + parsed.target);
         }

@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { BrokerHttpError, brokerRequest } from '../broker/server.js';
 import { resolveActiveSession } from '../shared/paths.js';
@@ -186,6 +187,21 @@ function textResult(text: string, isError = false): {
     content: [{ type: 'text', text }],
     isError,
   };
+}
+
+function readServerVersion(): string {
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  for (const rel of ['../../../package.json', '../../package.json']) {
+    try {
+      const pkg = JSON.parse(
+        fs.readFileSync(path.resolve(here, rel), 'utf8'),
+      ) as { version?: unknown };
+      if (typeof pkg.version === 'string' && pkg.version) return pkg.version;
+    } catch {
+      // try next candidate
+    }
+  }
+  return '0.2.0';
 }
 
 export async function runMcpStdioServer(
@@ -440,7 +456,7 @@ export async function runMcpStdioServer(
           },
           serverInfo: {
             name: 'dev-squad',
-            version: '0.1.0',
+            version: readServerVersion(),
           },
         },
       });

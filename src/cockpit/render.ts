@@ -345,6 +345,8 @@ export interface RenderedFrame {
   ansi: string;
   cursorRow: number;
   cursorCol: number;
+  clampedScrollOffset?: number;
+  clampedReaderScrollTop?: number;
 }
 
 function renderStatusBadge(status: string): string {
@@ -386,6 +388,73 @@ function slotLabel(actor: string, snapshot: SessionSnapshot): string {
   return sanitizeInlineText(actor).toUpperCase();
 }
 
+function tokenizeProseSegments(
+  rawLine: string,
+  baseColor: string,
+): Array<{ text: string; style: string }> {
+  const segments: Array<{ text: string; style: string }> = [];
+  const push = (text: string, style: string): void => {
+    if (!text) return;
+    const prev = segments[segments.length - 1];
+    if (prev && prev.style === style) prev.text += text;
+    else segments.push({ text, style });
+  };
+
+  const parts = rawLine.split(/(`[^`]+`)/g);
+  for (const segment of parts) {
+    if (segment.startsWith('`') && segment.endsWith('`') && segment.length >= 2) {
+      const inner = segment.slice(1, -1);
+      const firstWord = inner.trim().split(/\s+/)[0] ?? '';
+      const style =
+        firstWord.startsWith('/') && findCommand(firstWord)
+          ? `${ANSI.bold}${ANSI.mint}`
+          : ANSI.sky;
+      push(inner, style);
+      continue;
+    }
+
+    for (const word of segment.match(/\s+|\S+/g) ?? []) {
+      if (/^\s+$/.test(word)) {
+        push(word, baseColor);
+        continue;
+      }
+      const clean = word.replace(/^[("'[]+|[.,;:!?)"'\]]+$/g, '');
+      if (!clean) {
+        push(word, baseColor);
+        continue;
+      }
+      const lead = word.slice(0, word.indexOf(clean));
+      const trail = word.slice(lead.length + clean.length);
+      if (clean.startsWith('/') && clean.length > 1 && findCommand(clean)) {
+        push(lead, baseColor);
+        push(clean, `${ANSI.bold}${ANSI.mint}`);
+        push(trail, baseColor);
+      } else if (/^@(both|all|claude|alpha|gemini|agy|omega)$/i.test(clean)) {
+        push(lead, baseColor);
+        const lower = clean.toLowerCase();
+        const tStyle =
+          lower === '@claude' || lower === '@alpha'
+            ? `${ANSI.bold}${ANSI.amber}`
+            : lower === '@gemini' || lower === '@agy' || lower === '@omega'
+              ? `${ANSI.bold}${ANSI.cyan}`
+              : `${ANSI.bold}${ANSI.violet}`;
+        push(clean, tStyle);
+        push(trail, baseColor);
+      } else {
+        const subToks = tokenizeInput(clean);
+        if (subToks.length === 1 && subToks[0]?.kind === 'path') {
+          push(lead, baseColor);
+          push(clean, ANSI.gold);
+          push(trail, baseColor);
+        } else {
+          push(word, baseColor);
+        }
+      }
+    }
+  }
+  return segments;
+}
+
 function formatInlineProseWithCommands(
   rawLine: string,
   baseColor: string,
@@ -396,39 +465,8 @@ function formatInlineProseWithCommands(
     return `${leadSpaces}${formatTokensAnsi(trimmed, baseColor)}`;
   }
 
-  // Highlight inline `/commands`, `@targets`, `backtick code`, and file paths inside prose
-  const parts = rawLine.split(/(`[^`]+`)/g);
-  return parts
-    .map((segment) => {
-      if (segment.startsWith('`') && segment.endsWith('`') && segment.length >= 2) {
-        const inner = segment.slice(1, -1);
-        if (inner.startsWith('/') && findCommand(inner.split(/\s+/)[0]!)) {
-          return `${ANSI.bold}${ANSI.mint}${inner}${ANSI.reset}`;
-        }
-        return `${ANSI.sky}${inner}${ANSI.reset}`;
-      }
-      return (segment.match(/\s+|\S+/g) ?? [])
-        .map((word) => {
-          if (/^\s+$/.test(word)) return word;
-          const clean = word.replace(/^[("'[]+|[.,;:!?)"'\]]+$/g, '');
-          if (!clean) return `${baseColor}${word}${ANSI.reset}`;
-          const lead = word.slice(0, word.indexOf(clean));
-          const trail = word.slice(lead.length + clean.length);
-          if (clean.startsWith('/') && clean.length > 1 && findCommand(clean)) {
-            return `${baseColor}${lead}${ANSI.bold}${ANSI.mint}${clean}${ANSI.reset}${baseColor}${trail}${ANSI.reset}`;
-          }
-          if (/^@(both|all|claude|alpha|gemini|agy|omega)$/i.test(clean)) {
-            const styled = formatTokensAnsi(clean, baseColor);
-            return `${baseColor}${lead}${styled}${baseColor}${trail}${ANSI.reset}`;
-          }
-          const subToks = tokenizeInput(clean);
-          if (subToks.length === 1 && subToks[0]?.kind === 'path') {
-            return `${baseColor}${lead}${ANSI.gold}${clean}${ANSI.reset}${baseColor}${trail}${ANSI.reset}`;
-          }
-          return `${baseColor}${word}${ANSI.reset}`;
-        })
-        .join('');
-    })
+  return tokenizeProseSegments(rawLine, baseColor)
+    .map((s) => `${s.style}${s.text}${ANSI.reset}`)
     .join('');
 }
 
@@ -446,81 +484,117 @@ function wrapProseParagraph(
     }).lines.map((l) => l.ansi);
   }
 
-  const words = safe.match(/\s+|\S+/g) ?? [];
-  const plainLines: string[] = [];
-  let current = '';
-  let currentCols = 0;
-  let limit = Math.max(8, firstWidth);
-
-  for (const part of words) {
-    if (/^\s+$/.test(part)) {
-      if (currentCols > 0 && currentCols + 1 <= limit) {
-        current += ' ';
-        currentCols += 1;
-      }
-      continue;
-    }
-    const wordCols = visibleLength(part);
-    if (currentCols === 0) {
-      if (wordCols <= limit) {
-        current = part;
-        currentCols = wordCols;
-      } else {
-        // Hard-wrap single very long token
-        let chunk = '';
-        let chunkCols = 0;
-        for (const ch of part) {
-          const cw = codePointWidth(ch.codePointAt(0)!);
-          if (chunkCols > 0 && chunkCols + cw > limit) {
-            plainLines.push(chunk);
-            chunk = ch;
-            chunkCols = cw;
-            limit = Math.max(8, nextWidth);
-          } else {
-            chunk += ch;
-            chunkCols += cw;
-          }
-        }
-        current = chunk;
-        currentCols = chunkCols;
-      }
-      continue;
-    }
-
-    if (currentCols + wordCols <= limit) {
-      current += part;
-      currentCols += wordCols;
-    } else {
-      plainLines.push(current.trimEnd());
-      limit = Math.max(8, nextWidth);
-      if (wordCols <= limit) {
-        current = part;
-        currentCols = wordCols;
-      } else {
-        let chunk = '';
-        let chunkCols = 0;
-        for (const ch of part) {
-          const cw = codePointWidth(ch.codePointAt(0)!);
-          if (chunkCols > 0 && chunkCols + cw > limit) {
-            plainLines.push(chunk);
-            chunk = ch;
-            chunkCols = cw;
-          } else {
-            chunk += ch;
-            chunkCols += cw;
-          }
-        }
-        current = chunk;
-        currentCols = chunkCols;
-      }
+  // Tokenize inline backtick code spans, /commands, @targets, and paths BEFORE wrapping
+  // so multi-word backtick spans never split into orphaned backticks across wrapped lines.
+  const segments = tokenizeProseSegments(safe, baseColor);
+  const cps: string[] = [];
+  const styles: string[] = [];
+  const widths: number[] = [];
+  for (const seg of segments) {
+    for (const ch of seg.text) {
+      cps.push(ch);
+      styles.push(seg.style);
+      widths.push(codePointWidth(ch.codePointAt(0)!));
     }
   }
 
-  if (current.length > 0 || plainLines.length === 0) {
-    plainLines.push(current.trimEnd());
+  if (cps.length === 0) return [''];
+
+  const spans: Array<{ start: number; end: number; cols: number; isSpace: boolean }> = [];
+  let k = 0;
+  while (k < cps.length) {
+    const isSpace = cps[k] === ' ';
+    let end = k + 1;
+    let spanCols = widths[k]!;
+    if (!isSpace) {
+      while (end < cps.length && cps[end] !== ' ') {
+        spanCols += widths[end]!;
+        end++;
+      }
+    }
+    spans.push({ start: k, end, cols: spanCols, isSpace });
+    k = end;
   }
 
-  return plainLines.map((line) => formatInlineProseWithCommands(line, baseColor));
+  const w0 = Math.max(8, firstWidth);
+  const wNext = Math.max(8, nextWidth);
+  const ranges: Array<{ start: number; end: number }> = [];
+  let lineStart = 0;
+  let lineEnd = 0;
+  let lineCols = 0;
+  let limit = w0;
+
+  const pushLine = (nextStart: number): void => {
+    let trimmedEnd = lineEnd;
+    while (trimmedEnd > lineStart && cps[trimmedEnd - 1] === ' ') trimmedEnd--;
+    ranges.push({ start: lineStart, end: trimmedEnd });
+    lineStart = nextStart;
+    lineEnd = nextStart;
+    lineCols = 0;
+    limit = wNext;
+  };
+
+  for (const span of spans) {
+    if (span.isSpace) {
+      if (lineCols === 0) {
+        lineStart = span.end;
+        lineEnd = span.end;
+        continue;
+      }
+      if (lineCols + span.cols <= limit) {
+        lineEnd = span.end;
+        lineCols += span.cols;
+      } else {
+        pushLine(span.end);
+      }
+      continue;
+    }
+
+    if (lineCols + span.cols <= limit) {
+      lineEnd = span.end;
+      lineCols += span.cols;
+      continue;
+    }
+
+    if (lineCols > 0 && span.cols <= wNext) {
+      pushLine(span.start);
+      lineEnd = span.end;
+      lineCols = span.cols;
+      continue;
+    }
+
+    for (let idx = span.start; idx < span.end; idx++) {
+      const cw = widths[idx]!;
+      if (lineCols > 0 && lineCols + cw > limit) {
+        pushLine(idx);
+      }
+      lineEnd = idx + 1;
+      lineCols += cw;
+    }
+  }
+
+  if (lineEnd > lineStart || ranges.length === 0) {
+    let trimmedEnd = lineEnd;
+    while (trimmedEnd > lineStart && cps[trimmedEnd - 1] === ' ') trimmedEnd--;
+    ranges.push({ start: lineStart, end: trimmedEnd });
+  }
+
+  return ranges.map((r) => {
+    let ansi = '';
+    let idx = r.start;
+    while (idx < r.end) {
+      const st = styles[idx]!;
+      let runEnd = idx + 1;
+      let runText = cps[idx]!;
+      while (runEnd < r.end && styles[runEnd] === st) {
+        runText += cps[runEnd]!;
+        runEnd++;
+      }
+      ansi += `${st}${runText}${ANSI.reset}`;
+      idx = runEnd;
+    }
+    return ansi;
+  });
 }
 
 function formatMessageLines(
@@ -886,7 +960,12 @@ function renderReaderModal(
     allRows.map((line) => `\x1b[2K${line}`).join('\r\n') +
     `\x1b[${allRows.length};${cols}H`;
 
-  return { ansi, cursorRow: allRows.length, cursorCol: cols };
+  return {
+    ansi,
+    cursorRow: allRows.length,
+    cursorCol: cols,
+    clampedReaderScrollTop: top,
+  };
 }
 
 function buildLiveCommandHint(safeInput: string): string | null {
@@ -1163,5 +1242,10 @@ export function renderCockpitFrame(state: CockpitRenderState): RenderedFrame {
     allRows.map((line) => `\x1b[2K${line}`).join('\r\n') +
     `\x1b[${cursorRow};${cursorCol}H`;
 
-  return { ansi, cursorRow, cursorCol };
+  return {
+    ansi,
+    cursorRow,
+    cursorCol,
+    clampedScrollOffset: clampedOffset,
+  };
 }

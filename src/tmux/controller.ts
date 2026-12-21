@@ -127,6 +127,8 @@ export class TmuxController {
 
     // Configure session-scoped ergonomics (never alters global tmux defaults)
     this.safeSetOption('mouse', 'on');
+    // Allow modified keys (Ctrl+Backspace, Ctrl+Delete, Ctrl+Arrow) to reach the Cockpit pane
+    this.safeSetOption('extended-keys', 'on');
     this.safeSetOption('status', 'on');
     this.safeSetOption('status-style', 'bg=#11141a,fg=#a5b0bf');
     this.safeSetOption(

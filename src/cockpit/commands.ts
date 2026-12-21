@@ -360,6 +360,9 @@ export async function handleCockpitInput(
       const parts = arg.split('::');
       const title = parts[0]!.trim();
       const detail = parts.slice(1).join('::').trim();
+      if (!title) {
+        return { flash: 'Usage: /board Title :: Detail' };
+      }
       await brokerRequest(ctx.socketPath, 'POST', '/board', {
         author: 'user',
         kind: 'task',
@@ -514,6 +517,13 @@ export async function handleCockpitInput(
       dispatchRes.blocked === 'dialog'
         ? 'dialog open in pane'
         : 'currently busy';
+    if (target === 'both' && dispatchRes.queued.length === 1) {
+      const queuedAgent = dispatchRes.queued[0]!;
+      const deliveredAgent = queuedAgent === 'claude' ? 'gemini' : 'claude';
+      return {
+        flash: `Dispatched to @${deliveredAgent}; queued for @${queuedAgent} (${why} · /queue send or /queue cancel).`,
+      };
+    }
     return {
       flash: `Queued for @${dispatchRes.queued.join(', @')} (${why} · /queue send or /queue cancel).`,
     };

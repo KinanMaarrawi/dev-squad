@@ -4,13 +4,13 @@
 
 `dev-squad` launches real native coding-agent TUIs side-by-side on any repository with a raw-mode ANSI **Squad Cockpit** at the bottom and a live **Flight Deck Web Mission Control** in your browser—while writing **zero tracking or config files** into your target repository.
 
-![dev-squad 3-pane tmux workspace: two agents side-by-side with the Squad Cockpit below, showing a live /split playbook, auto-relay hops, and the Git Collision Radar](assets/tmux-workspace.png)
+![dev-squad 3-pane tmux workspace: Claude Code and Antigravity side-by-side with the Squad Cockpit below, showing a live /split playbook, auto-relay hops, prompt queue, and the Git Collision Radar](assets/tmux-workspace.png)
 
-<p align="center"><sub>A real <code>dev-squad demo</code> session right after <code>/split</code>: Core claims scope, posts a contract, and hands off to Surface, which wakes on its own, verifies, and replies. The Cockpit tracks relay hops (2/4) and flags unclaimed dirty files.</sub></p>
+<p align="center"><sub>A <code>claude + agy</code> workspace after <code>/split</code>: Core claims scope, posts a contract, and hands off to Surface via auto-relay while the Cockpit tracks relay hops (2/4), queued prompts, Git Collision Radar, and live command syntax highlighting.</sub></p>
 
-![Flight Deck Web Mission Control showing agent status cards, the auto-relay hop circuit, the peer packet stream, the Git Territory and Collision Radar, and the Shared Squad Blackboard](assets/web-flight-deck.png)
+![Flight Deck Web Mission Control showing agent status cards, the auto-relay hop circuit, the peer packet stream, pending prompt queue, Git Territory and Collision Radar, and the Shared Squad Blackboard](assets/web-flight-deck.png)
 
-<p align="center"><sub>The same session in the Flight Deck web dashboard, served on localhost over SSE.</sub></p>
+<p align="center"><sub>The same session in Flight Deck Web Mission Control, served privately on localhost over SSE with authenticated single-use sign-in links.</sub></p>
 
 ---
 
@@ -22,7 +22,7 @@ Running two coding agents in separate terminals usually turns **you** into a hum
 1. **Direct Agent-to-Agent Relay (No Copy-Paste):** Agents message each other directly with `peer_send` and `peer_inbox`. Idle peers are woken automatically via `tmux` bracketed paste; busy peers receive incoming messages atomically on turn completion via `Stop` hooks—capped by a configurable hop limit (default `4` hops) so agents can never spiral into an infinite loop.
 2. **Zero Target-Repo Pollution:** No `PLAN.md`, `HANDOFF.md`, `.mcp.json`, or `.claude/` files are ever written into the repo you are working on. Shared contracts, tasks, and review findings live on the in-session **Squad Blackboard** (`squad_board`).
 3. **Live Git Collision Radar:** Cross-checks each agent's declared file ownership (`claim_scope`) against live `git status --porcelain` edits—flagging overlapping scope claims and unclaimed dirty files in real time before merge conflicts happen.
-4. **Built for Real Quota Limits:** Seamlessly switch between `claude + agy`, **Twin-AGY (`agy + agy`)** when conserving Claude quota, **Quota-Shield (`/conserve`)** to keep Claude asleep during chatter, **Pass the Baton (`/baton`)** to rescue an in-flight task when an agent hits a rate limit, or **`dev-squad demo`** to test everything offline with zero tokens.
+4. **Built for Real Quota Limits:** Seamlessly switch between `claude + agy`, **Twin-AGY (`agy + agy`)**, **Quota-Shield (`/conserve`)** to keep Claude asleep during peer chatter, or **Pass the Baton (`/baton`)** to rescue an in-flight task when an agent hits a rate limit.
 5. **Zero External Runtime Dependencies:** Built strictly on Node.js 22 `node:*` built-in standard library modules. Only `typescript` and `@types/node` exist as `devDependencies`.
 
 ---
@@ -61,13 +61,13 @@ flowchart TB
 - **OS:** Linux or macOS
 - **Node.js `>= 22.0.0`** (e.g., `brew install node`, `dnf install nodejs`, `fnm install 22`, or `nvm install 22`)
 - **`tmux`** (`brew install tmux`, `sudo apt install tmux`, or `sudo dnf install tmux`)
-- **Antigravity CLI (`agy`)** and/or **Claude Code CLI (`claude`)** *(neither is required to run `dev-squad demo`)*
+- **Antigravity CLI (`agy`)** and/or **Claude Code CLI (`claude`)**
 
 Make sure `~/.local/bin` is on your `PATH` (add `export PATH="$HOME/.local/bin:$PATH"` to `~/.zshrc` or `~/.bashrc` if needed).
 
 ### Option 1: One-Line Prebuilt Release Install (Recommended for Any Machine)
 
-Downloads the prebuilt zero-dependency GitHub Release archive (~35 KB), verifies its SHA-256 checksum, extracts to `~/.local/share/dev-squad`, installs `~/.local/bin/dev-squad`, and registers the Antigravity plugin—**no `git` or `npm install` required**:
+Downloads the prebuilt zero-dependency GitHub Release archive (~100 KB), verifies its SHA-256 checksum, extracts to `~/.local/share/dev-squad`, installs `~/.local/bin/dev-squad`, and registers the Antigravity plugin—**no `git` or `npm install` required**:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/KinanMaarrawi/dev-squad/main/scripts/install.sh | sh
@@ -78,7 +78,7 @@ dev-squad doctor
 
 To pin a specific release version:
 ```bash
-curl -fsSL https://raw.githubusercontent.com/KinanMaarrawi/dev-squad/main/scripts/install.sh | DEV_SQUAD_VERSION=v0.1.0 sh
+curl -fsSL https://raw.githubusercontent.com/KinanMaarrawi/dev-squad/main/scripts/install.sh | DEV_SQUAD_VERSION=v0.2.0 sh
 ```
 
 *(Note: `install.sh` requires SHA-256 checksum verification by default using `sha256sum`, `shasum`, or `openssl`. On minimal containers lacking all three, set `DEV_SQUAD_SKIP_CHECKSUM=1` explicitly to opt out.)*
@@ -140,21 +140,20 @@ dev-squad --conserve
 - **Top-Left (`claude`):** Native `claude` TUI configured ephemerally via `--mcp-config`, `--settings`, and `--append-system-prompt-file` stored in `~/.local/state/dev-squad/sessions/<id>/`. Owns *Core, Backend & Domain Logic* by default.
 - **Top-Right (`gemini`):** Native `agy --no-server` TUI with session-injected system instructions. Owns *Surface, Tooling & Verification* by default.
 
-### 2. Twin-AGY Mode (`agy + agy` — Zero Claude Tokens)
+### 2. Twin-AGY Mode (`agy + agy`)
 ```bash
 dev-squad twin
 ```
 - Launches **two independent `agy --no-server` embedded instances** side-by-side:
   - **Top-Left (`AGY-Core` / `ALPHA`):** Injected with the *Core, Architecture & Domain Logic* persona (`DEV_SQUAD_AGENT=claude`).
   - **Top-Right (`AGY-Surface` / `OMEGA`):** Injected with the *Surface, Verification & Adversarial Review* persona (`DEV_SQUAD_AGENT=gemini`).
-- Full peer relay, Blackboard, Git Collision Radar, and Playbooks work identically without spending a single Claude token.
+- Full peer relay, Blackboard, Git Collision Radar, and Playbooks work identically across both panes.
 
-### 3. Zero-Token Interactive Simulator (`sim + sim`)
+### 3. Interactive Simulator (`dev-squad demo`)
 ```bash
 dev-squad demo
 ```
-- Launches two interactive ANSI simulated agents (**Sim-Core** and **Sim-Surface**) wired into the **real** Unix-socket Broker, **real** Squad Blackboard, **real** Git Collision Radar, and **real** Web Flight Deck.
-- Try `/split`, `/duel`, `/review`, `/baton`, `/conserve`, and the browser dashboard immediately for free.
+- Launches two local simulated agents wired into the real Unix-socket Broker, Squad Blackboard, Git Collision Radar, and Web Flight Deck for offline testing and development.
 
 ---
 
@@ -264,8 +263,8 @@ Inside an active session, both panes automatically gain 6 tools from the `dev-sq
 ```text
 Usage:
   dev-squad [options]         Launch 3-pane squad in current repository (default: claude + agy)
-  dev-squad twin [options]    Launch Twin-AGY squad (agy + agy — zero Claude tokens)
-  dev-squad demo [options]    Launch interactive Zero-Token Simulator squad
+  dev-squad twin [options]    Launch Twin-AGY squad (agy + agy)
+  dev-squad demo [options]    Launch local simulated squad for offline testing
   dev-squad web [--no-open]   Open Web Flight Deck with a fresh single-use sign-in link
   dev-squad status            Inspect active session status, claims, queue, hops & radar
   dev-squad attach            Re-attach to the active tmux squad session for this workspace
@@ -276,7 +275,7 @@ Usage:
 
 Launch Options:
   --twin, --twin-agy          Run two independent Antigravity (agy --no-server) panes (Core + Surface)
-  --demo                      Run interactive zero-token simulated agents connected to the real Broker
+  --demo                      Run local simulated agents connected to the real Broker
   --conserve, --shield        Start with Quota-Shield ON (Claude only wakes on /review or @claude)
   --hops <n>                  Set auto-relay hop cap (default: 4)
   --web-port <port>           Pin localhost port for Flight Deck Web Mission Control (default: ephemeral)
@@ -301,7 +300,7 @@ dev-squad/
 │   ├── tmux/         # 3-pane tmux layout controller & bracketed-paste prompt injector
 │   ├── cockpit/      # Raw-mode ANSI TUI renderer, keyboard loop & slash-command router
 │   ├── web/          # Self-contained zero-dep Flight Deck Web Mission Control UI
-│   └── cli/          # CLI entry, session bootstrap, zero-token simulator, doctor & installer
+│   └── cli/          # CLI entry, session bootstrap, local simulator, doctor & installer
 ├── scripts/
 │   └── install.mjs   # Global CLI wrapper & Antigravity plugin installer
 └── tests/
@@ -313,5 +312,5 @@ dev-squad/
 npm run typecheck     # Strict TypeScript check (tsc --noEmit)
 npm test              # Build + run unit & isolated tmux -L E2E integration suites
 npm run release:pack  # Build release/dev-squad-v*.tar.gz + SHA-256 checksums
-npm run screenshots   # Regenerate assets/*.png from a live demo session (needs tmux, Firefox, ImageMagick)
+npm run screenshots   # Regenerate assets/*.png from real Cockpit & Flight Deck renderers (needs Firefox, ImageMagick)
 ```
