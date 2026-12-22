@@ -115,8 +115,7 @@ describe('dev-squad core: broker, relay, quota-shield, radar, MCP, and hooks', (
       );
       sseReq.end();
 
-      // Wait briefly for initial SSE connect frame
-      await new Promise((r) => setTimeout(r, 60));
+      await until(() => receivedSnapshots.length >= 1, 'initial SSE snapshot');
       assert.ok(receivedSnapshots.length >= 1, 'Expected initial SSE snapshot');
 
       // Claim scopes with subdirectory overlap
@@ -168,7 +167,7 @@ describe('dev-squad core: broker, relay, quota-shield, radar, MCP, and hooks', (
       assert.equal(b2.board.length, 1);
       assert.equal(b2.item.status, 'agreed');
 
-      await new Promise((r) => setTimeout(r, 60));
+      await until(() => receivedSnapshots.length >= 4, 'live SSE pushes after mutations');
       assert.ok(receivedSnapshots.length >= 4, 'Expected live SSE pushes after mutations');
       sseReq.destroy();
     } finally {
@@ -432,7 +431,7 @@ describe('dev-squad core: broker, relay, quota-shield, radar, MCP, and hooks', (
         })}\n`,
       );
 
-      await new Promise((r) => setTimeout(r, 120));
+      await until(() => ndLines.length >= 4, '4 NDJSON MCP replies');
       ndIn.end();
       await serverPromise;
 
@@ -467,7 +466,7 @@ describe('dev-squad core: broker, relay, quota-shield, radar, MCP, and hooks', (
         params: { name: 'peer_inbox', arguments: { unreadOnly: true } },
       });
       clIn.write(`Content-Length: ${Buffer.byteLength(callPayload, 'utf8')}\r\n\r\n${callPayload}`);
-      await new Promise((r) => setTimeout(r, 80));
+      await until(() => rawClOut.includes('"isError":false'), 'Content-Length MCP reply');
       clIn.end();
       await clPromise;
 
@@ -931,7 +930,10 @@ describe('dev-squad core: broker, relay, quota-shield, radar, MCP, and hooks', (
         ),
       );
       assert.ok(results.every((r) => r.delivered));
-      await new Promise((r) => setTimeout(r, 150));
+      await until(
+        () => tmux.capturePane(panes.claude).split('\n').filter(Boolean).length >= 4,
+        'concurrent pastes echoed by cat',
+      );
       const lines = tmux.capturePane(panes.claude).split('\n').filter(Boolean);
       assert.deepEqual(lines, ['AAA', 'AAA', 'B[201~BB', 'B[201~BB']);
 
@@ -940,7 +942,10 @@ describe('dev-squad core: broker, relay, quota-shield, radar, MCP, and hooks', (
         env: buildTmuxEnv(socketName),
       });
       await injectPromptIntoPane({ paneId: panes.gemini, text: 'CCC', tmuxSocketName: socketName });
-      await new Promise((r) => setTimeout(r, 150));
+      await until(
+        () => tmux.capturePane(panes.gemini).split('\n').filter(Boolean).length >= 2,
+        'copy-mode paste echoed by cat',
+      );
       assert.deepEqual(tmux.capturePane(panes.gemini).split('\n').filter(Boolean), ['CCC', 'CCC']);
       assert.equal((await probePane(panes.gemini, socketName)).state, 'unknown');
       assert.equal((await probePane('%999', socketName)).state, 'gone');

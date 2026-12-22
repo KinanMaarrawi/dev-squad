@@ -763,15 +763,15 @@ describe('dev-squad E2E integration: isolated tmux -L 3-pane workspace, Web Flig
       assert.equal(confirmBody.ending, true);
 
       // Drain SSE stream to verify `event: ended` frame was flushed before teardown
-      const sseDeadline = Date.now() + 3000;
-      while (!sseBuffer.includes('event: ended') && Date.now() < sseDeadline) {
-        const chunk = await Promise.race([
-          reader.read(),
-          sleep(250).then(() => null),
-        ]);
-        if (!chunk) continue;
-        if (chunk.done) break;
-        sseBuffer += decoder.decode(chunk.value, { stream: true });
+      const abortTimer = setTimeout(() => sseAbort.abort(), 3000);
+      try {
+        while (!sseBuffer.includes('event: ended')) {
+          const chunk = await reader.read().catch(() => ({ done: true, value: undefined }));
+          if (chunk.done) break;
+          sseBuffer += decoder.decode(chunk.value, { stream: true });
+        }
+      } finally {
+        clearTimeout(abortTimer);
       }
       assert.ok(
         sseBuffer.includes('event: ended'),
