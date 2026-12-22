@@ -1,31 +1,28 @@
 import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { brokerRequest, startBrokerServer } from '../broker/server.js';
 import { runCockpitApp } from '../cockpit/app.js';
-import { buildClaudeHookSettings } from '../hooks/claude-settings.js';
+import { ENGINES } from '../engines/index.js';
 import {
   getBrokerSocketPath,
   getSessionDir,
   resolveActiveSession,
 } from '../shared/paths.js';
+import { shellQuote } from '../shared/shell.js';
 import { executePlaybook } from '../shared/playbooks.js';
 import {
   type AgentId,
   type DispatchTarget,
   type SquadLineup,
   type WakeResult,
-  buildDualAgentPrompt,
   getLineupProfiles,
 } from '../shared/protocol.js';
 import { TmuxController, buildTmuxEnv } from '../tmux/controller.js';
 import { injectPromptIntoPane, probePane } from '../tmux/injector.js';
 import { renderMissionControlHtml } from '../web/mission-control.js';
-import { locateBinary } from './doctor.js';
 import {
-  installGlobalDevSquad,
   resolveDistRoot,
   resolvePinnedNodeBinary,
 } from './installer.js';
@@ -52,78 +49,9 @@ export interface LaunchedSessionInfo {
   lineup: SquadLineup;
 }
 
-function shellQuote(arg: string): string {
-  return `'${arg.replace(/'/g, `'\\''`)}'`;
-}
-
 function slugifyRepoName(workspaceRoot: string): string {
   const base = path.basename(workspaceRoot) || 'repo';
   return base.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 20) || 'repo';
-}
-
-function writeClaudeSessionConfigs(opts: {
-  sessionId: string;
-  socketPath: string;
-  workspaceRoot: string;
-  lineup: SquadLineup;
-  nodeBin: string;
-  distRoot: string;
-  claudeVersion?: string;
-}): {
-  mcpConfigPath: string;
-  settingsPath: string;
-  systemPromptPath: string;
-} {
-  const sessionDir = getSessionDir(opts.sessionId);
-  fs.mkdirSync(sessionDir, { recursive: true, mode: 0o700 });
-
-  const mcpEntry = path.join(opts.distRoot, 'mcp', 'server.js');
-  const hookEntry = path.join(opts.distRoot, 'hooks', 'handler.js');
-
-  const mcpConfigPath = path.join(sessionDir, 'claude-mcp.json');
-  fs.writeFileSync(
-    mcpConfigPath,
-    `${JSON.stringify(
-      {
-        mcpServers: {
-          'dev-squad': {
-            command: opts.nodeBin,
-            args: [mcpEntry, '--agent', 'claude'],
-            env: {
-              DEV_SQUAD_SESSION_ID: opts.sessionId,
-              DEV_SQUAD_SOCKET: opts.socketPath,
-              DEV_SQUAD_AGENT: 'claude',
-              DEV_SQUAD_LINEUP: opts.lineup,
-            },
-          },
-        },
-      },
-      null,
-      2,
-    )}\n`,
-    { mode: 0o600 },
-  );
-
-  const hookCmdBase = `${shellQuote(opts.nodeBin)} ${shellQuote(hookEntry)} --platform claude`;
-  const settingsPath = path.join(sessionDir, 'claude-settings.json');
-  fs.writeFileSync(
-    settingsPath,
-    `${JSON.stringify(
-      buildClaudeHookSettings(hookCmdBase, opts.claudeVersion),
-      null,
-      2,
-    )}\n`,
-    { mode: 0o600 },
-  );
-
-  const systemPromptPath = path.join(sessionDir, 'claude-system-prompt.md');
-  fs.writeFileSync(
-    systemPromptPath,
-    `${buildDualAgentPrompt('claude', opts.workspaceRoot, opts.lineup)}\n`,
-    { mode: 0o600 },
-  );
-
-  return { mcpConfigPath, settingsPath, systemPromptPath };
 }
 
 function wrapWithSocketWaitAndEnv(
@@ -163,41 +91,6 @@ export async function launchSquadSession(
   const distRoot = resolveDistRoot();
   const cliEntry = path.join(distRoot, 'cli', 'index.js');
 
-  // Ensure Antigravity plugin is installed and up to date when launching real agy panes
-  if (options.lineup === 'claude+agy' || options.lineup === 'twin-agy') {
-    const pluginDir = path.join(
-      os.homedir(),
-      '.gemini',
-      'config',
-      'plugins',
-      'dev-squad',
-    );
-    const agyPluginJson = path.join(pluginDir, 'plugin.json');
-    const agyMcpJson = path.join(pluginDir, 'mcp_config.json');
-    let needsInstall = !fs.existsSync(agyPluginJson) || !fs.existsSync(agyMcpJson);
-    if (!needsInstall) {
-      try {
-        const mcpRaw = JSON.parse(fs.readFileSync(agyMcpJson, 'utf8')) as {
-          mcpServers?: { 'dev-squad'?: { command?: string; args?: string[] } };
-        };
-        const srv = mcpRaw.mcpServers?.['dev-squad'];
-        if (
-          !srv?.command ||
-          !fs.existsSync(srv.command) ||
-          !srv.args?.[0] ||
-          !fs.existsSync(srv.args[0])
-        ) {
-          needsInstall = true;
-        }
-      } catch {
-        needsInstall = true;
-      }
-    }
-    if (needsInstall && !options.leftCmdOverride && !options.rightCmdOverride) {
-      installGlobalDevSquad({ distRoot, nodeBinary: nodeBin });
-    }
-  }
-
   const baseEnv: Record<string, string> = {
     DEV_SQUAD_SESSION_ID: sessionId,
     DEV_SQUAD_SOCKET: socketPath,
@@ -213,74 +106,20 @@ export async function launchSquadSession(
       : {}),
   };
 
-  let leftExec: string;
-  let rightExec: string;
-
-  if (options.leftCmdOverride && options.rightCmdOverride) {
-    leftExec = options.leftCmdOverride;
-    rightExec = options.rightCmdOverride;
-  } else if (options.lineup === 'demo') {
-    leftExec = `${shellQuote(nodeBin)} ${shellQuote(cliEntry)} _sim --agent claude --session-id ${shellQuote(sessionId)}`;
-    rightExec = `${shellQuote(nodeBin)} ${shellQuote(cliEntry)} _sim --agent gemini --session-id ${shellQuote(sessionId)}`;
-  } else if (options.lineup === 'twin-agy') {
-    const agyLoc = locateBinary('agy');
-    if (!agyLoc.found || !agyLoc.path) {
-      throw new Error(
-        'Antigravity (`agy`) binary not found. Run `dev-squad demo` for simulated mode.',
-      );
-    }
-    leftExec = `${shellQuote(agyLoc.path)} --no-server`;
-    rightExec = `${shellQuote(agyLoc.path)} --no-server`;
-  } else {
-    // claude+agy
-    const claudeLoc = locateBinary('claude');
-    const agyLoc = locateBinary('agy');
-    if (!claudeLoc.found || !claudeLoc.path) {
-      throw new Error(
-        'Claude Code (`claude`) binary not found. Tip: run `dev-squad twin` for Twin-AGY mode or `dev-squad demo`!',
-      );
-    }
-    if (!agyLoc.found || !agyLoc.path) {
-      throw new Error(
-        'Antigravity (`agy`) binary not found. Run `dev-squad demo` for simulated mode.',
-      );
-    }
-
-    let claudeVersion: string | undefined;
-    try {
-      const verRes = spawnSync(claudeLoc.path, ['--version'], {
-        encoding: 'utf8',
-        timeout: 1500,
-        stdio: ['ignore', 'pipe', 'ignore'],
-      });
-      if (verRes.status === 0 && verRes.stdout) {
-        claudeVersion = verRes.stdout.trim();
-      }
-    } catch {
-      claudeVersion = undefined;
-    }
-
-    const claudeCfg = writeClaudeSessionConfigs({
+  const profiles = getLineupProfiles(options.lineup);
+  const buildAgentCommand = (agent: AgentId): string =>
+    ENGINES[profiles[agent].engine].buildCommand({
+      agent,
       sessionId,
+      sessionDir: getSessionDir(sessionId),
       socketPath,
       workspaceRoot,
       lineup: options.lineup,
       nodeBin,
       distRoot,
-      claudeVersion,
     });
-
-    leftExec = [
-      shellQuote(claudeLoc.path),
-      '--mcp-config',
-      shellQuote(claudeCfg.mcpConfigPath),
-      '--settings',
-      shellQuote(claudeCfg.settingsPath),
-      '--append-system-prompt-file',
-      shellQuote(claudeCfg.systemPromptPath),
-    ].join(' ');
-    rightExec = `${shellQuote(agyLoc.path)} --no-server`;
-  }
+  const leftExec = options.leftCmdOverride ?? buildAgentCommand('claude');
+  const rightExec = options.rightCmdOverride ?? buildAgentCommand('gemini');
 
   const leftCommand = wrapWithSocketWaitAndEnv(
     { ...baseEnv, DEV_SQUAD_AGENT: 'claude' },
@@ -292,8 +131,6 @@ export async function launchSquadSession(
     socketPath,
     rightExec,
   );
-
-  const profiles = getLineupProfiles(options.lineup);
 
   const cockpitArgs = [
     shellQuote(nodeBin),
@@ -504,6 +341,17 @@ export async function runEmbeddedCockpitHost(opts: {
     return { delivered: true };
   };
 
+  let shuttingDown = false;
+  const cleanShutdown = async (): Promise<void> => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    try {
+      await broker.close();
+    } finally {
+      tmux.killSession();
+    }
+  };
+
   let broker!: Awaited<ReturnType<typeof startBrokerServer>>;
   try {
     broker = await startBrokerServer({
@@ -535,6 +383,7 @@ export async function runEmbeddedCockpitHost(opts: {
       onUserDispatch: async ({ target, text }) => {
         return dispatchToPane(target, text);
       },
+      onEndSession: cleanShutdown,
       onPlaybookTrigger: async ({ playbook, arg }) => {
         return executePlaybook(
           {
@@ -565,14 +414,6 @@ export async function runEmbeddedCockpitHost(opts: {
     throw err;
   }
 
-  let shuttingDown = false;
-  const cleanShutdown = async (): Promise<void> => {
-    if (shuttingDown) return;
-    shuttingDown = true;
-    await broker.close();
-    tmux.killSession();
-  };
-
   process.on('SIGTERM', () => {
     void cleanShutdown().then(() => process.exit(0));
   });
@@ -588,6 +429,7 @@ export async function runEmbeddedCockpitHost(opts: {
       if (!panes) return false;
       return controllerSelectPane(panes[paneTarget], opts.tmuxSocketName);
     },
+    detach: () => tmux.detachClients(),
     onQuit: cleanShutdown,
   });
 }

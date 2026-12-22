@@ -4,10 +4,12 @@ import { brokerRequest } from '../broker/server.js';
 import type { PollStopResult } from '../broker/relay.js';
 import { resolveActiveSession } from '../shared/paths.js';
 import {
+  DEFAULT_LINEUP,
   type AgentId,
   type AgentRunStatus,
   type SquadLineup,
   buildDualAgentPrompt,
+  parseLineup,
 } from '../shared/protocol.js';
 
 const LIMIT_REASONS: Record<string, string> = {
@@ -70,6 +72,198 @@ function parseFlag(argv: string[], flag: string): string | undefined {
   return undefined;
 }
 
+interface HookCall {
+  event: string | undefined;
+  payload: Record<string, unknown>;
+  socketPath: string;
+  lineup: SquadLineup;
+  env: NodeJS.ProcessEnv;
+  /** Writes the reply the CLI expects; `{}` means "carry on". */
+  emit: (reply: Record<string, unknown>) => number;
+}
+
+type PlatformHandler = (call: HookCall) => Promise<number>;
+
+const handleAgy: PlatformHandler = async ({ event, payload, socketPath, lineup, env, emit }) => {
+  const agyAgent: AgentId =
+    env.DEV_SQUAD_AGENT === 'claude' ? 'claude' : 'gemini';
+
+  if (event === 'SessionStart') {
+    await brokerRequest(
+      socketPath,
+      'POST',
+      '/agents/status',
+      { agent: agyAgent, status: 'idle' },
+      1500,
+    );
+    const workspacePaths = Array.isArray(payload.workspacePaths)
+      ? payload.workspacePaths.filter(
+          (x): x is string => typeof x === 'string',
+        )
+      : [];
+    const workspaceRoot =
+      workspacePaths[0] ||
+      (typeof payload.cwd === 'string' ? payload.cwd : process.cwd());
+
+    const promptText = buildDualAgentPrompt(agyAgent, workspaceRoot, lineup);
+    return emit({
+      injectSteps: [
+        {
+          systemMessage: {
+            systemMessage: promptText,
+          },
+        },
+      ],
+    });
+  }
+
+  if (event === 'PreInvocation') {
+    if (payload.invocationNum === 0) {
+      await brokerRequest(
+        socketPath,
+        'POST',
+        '/agents/status',
+        { agent: agyAgent, status: 'busy' },
+        1500,
+      );
+    }
+    return emit({});
+  }
+
+  if (event === 'Stop') {
+    const terminationReason =
+      typeof payload.terminationReason === 'string'
+        ? payload.terminationReason
+        : undefined;
+
+    if (
+      terminationReason !== undefined &&
+      terminationReason.length > 0 &&
+      terminationReason !== 'NO_TOOL_CALL'
+    ) {
+      await brokerRequest(
+        socketPath,
+        'POST',
+        '/agents/status',
+        { agent: agyAgent, status: 'idle' },
+        1500,
+      );
+      return emit({});
+    }
+
+    // Continued turns poll too: the hop cap, not this hook, prevents endless relays.
+    const stopRes = await brokerRequest<PollStopResult>(
+      socketPath,
+      'POST',
+      '/relay/poll-stop',
+      { agent: agyAgent },
+      1500,
+    );
+
+    if (stopRes.shouldContinue && stopRes.prompt) {
+      return emit({
+        decision: 'continue',
+        reason: stopRes.prompt,
+      });
+    }
+    return emit({});
+  }
+
+  return emit({});
+};
+
+const handleClaude: PlatformHandler = async ({ event, payload, socketPath, env, emit }) => {
+  const claudeAgent: AgentId =
+    env.DEV_SQUAD_AGENT === 'gemini' ? 'gemini' : 'claude';
+
+  const report = async (
+    status: AgentRunStatus,
+    extra: { reason?: string; onlyIf?: AgentRunStatus[]; interrupted?: boolean } = {},
+  ): Promise<number> => {
+    await brokerRequest(
+      socketPath,
+      'POST',
+      '/agents/status',
+      { agent: claudeAgent, status, ...extra },
+      1500,
+    );
+    return emit({});
+  };
+
+  if (event === 'SessionStart') {
+    // Compaction re-fires SessionStart, possibly mid-turn: keep the current status.
+    return payload.source === 'compact' ? emit({}) : report('idle');
+  }
+
+  if (event === 'UserPromptSubmit') return report('busy');
+
+  if (event === 'PermissionRequest') {
+    const tool = typeof payload.tool_name === 'string' ? payload.tool_name : 'a tool';
+    return report('waiting', { reason: `Asking permission to use ${tool}` });
+  }
+
+  if (event === 'Notification') {
+    // Sent about a minute after a turn ended, so never let it hide a usage limit.
+    if (payload.notification_type === 'idle_prompt') {
+      return report('idle', { onlyIf: ['busy', 'waiting'] });
+    }
+    return report('waiting', {
+      reason: typeof payload.message === 'string' ? payload.message : 'Needs your answer',
+      onlyIf: ['starting', 'idle', 'busy'],
+    });
+  }
+
+  // The dialog was answered. Runs in the background, so it may arrive after Stop.
+  if (event === 'PostToolUse' || event === 'PostToolUseFailure') {
+    return report('busy', { onlyIf: ['waiting'] });
+  }
+
+  if (event === 'Interrupt') {
+    return report('idle', { reason: 'Interrupted', interrupted: true });
+  }
+
+  if (event === 'StopFailure') {
+    const error = typeof payload.error === 'string' ? payload.error : 'unknown';
+    if (error === 'max_output_tokens' || error === 'invalid_request') {
+      return report('idle', { reason: LIMIT_REASONS[error] });
+    }
+    return report('limited', { reason: LIMIT_REASONS[error] ?? 'Stopped by an API error' });
+  }
+
+  if (event === 'SessionEnd') {
+    // /clear and /resume start a new session straight away.
+    if (payload.reason === 'clear' || payload.reason === 'resume') return emit({});
+    return report('offline', { reason: 'Exited' });
+  }
+
+  if (event === 'Stop') {
+    // Continued turns (stop_hook_active) poll too: the hop cap prevents endless relays.
+    const stopRes = await brokerRequest<PollStopResult>(
+      socketPath,
+      'POST',
+      '/relay/poll-stop',
+      { agent: claudeAgent },
+      1500,
+    );
+
+    if (stopRes.shouldContinue && stopRes.prompt) {
+      return emit({
+        decision: 'block',
+        reason: stopRes.prompt,
+      });
+    }
+    return emit({});
+  }
+
+  return emit({});
+};
+
+/** Translates each CLI's hook events into broker calls, keyed by the `--platform` flag. */
+const PLATFORMS = new Map<string | undefined, PlatformHandler>([
+  ['agy', handleAgy],
+  ['claude', handleClaude],
+]);
+
 export async function runHookCli(
   argv: string[] = process.argv.slice(2),
   io?: HookIoOverride,
@@ -119,188 +313,11 @@ export async function runHookCli(
     }
 
     const socketPath = active.socketPath;
-    const lineup: SquadLineup =
-      env.DEV_SQUAD_LINEUP === 'twin-agy' || env.DEV_SQUAD_LINEUP === 'demo'
-        ? env.DEV_SQUAD_LINEUP
-        : 'claude+agy';
+    const lineup = parseLineup(env.DEV_SQUAD_LINEUP) ?? DEFAULT_LINEUP;
 
-    // ---------------- Antigravity (agy) ----------------
-    if (platform === 'agy') {
-      const agyAgent: AgentId =
-        env.DEV_SQUAD_AGENT === 'claude' ? 'claude' : 'gemini';
-
-      if (event === 'SessionStart') {
-        await brokerRequest(
-          socketPath,
-          'POST',
-          '/agents/status',
-          { agent: agyAgent, status: 'idle' },
-          1500,
-        );
-        const workspacePaths = Array.isArray(payload.workspacePaths)
-          ? payload.workspacePaths.filter(
-              (x): x is string => typeof x === 'string',
-            )
-          : [];
-        const workspaceRoot =
-          workspacePaths[0] ||
-          (typeof payload.cwd === 'string' ? payload.cwd : process.cwd());
-
-        const promptText = buildDualAgentPrompt(agyAgent, workspaceRoot, lineup);
-        return emit({
-          injectSteps: [
-            {
-              systemMessage: {
-                systemMessage: promptText,
-              },
-            },
-          ],
-        });
-      }
-
-      if (event === 'PreInvocation') {
-        if (payload.invocationNum === 0) {
-          await brokerRequest(
-            socketPath,
-            'POST',
-            '/agents/status',
-            { agent: agyAgent, status: 'busy' },
-            1500,
-          );
-        }
-        return emit({});
-      }
-
-      if (event === 'Stop') {
-        const terminationReason =
-          typeof payload.terminationReason === 'string'
-            ? payload.terminationReason
-            : undefined;
-
-        if (
-          terminationReason !== undefined &&
-          terminationReason.length > 0 &&
-          terminationReason !== 'NO_TOOL_CALL'
-        ) {
-          await brokerRequest(
-            socketPath,
-            'POST',
-            '/agents/status',
-            { agent: agyAgent, status: 'idle' },
-            1500,
-          );
-          return emit({});
-        }
-
-        // Continued turns poll too: the hop cap, not this hook, prevents endless relays.
-        const stopRes = await brokerRequest<PollStopResult>(
-          socketPath,
-          'POST',
-          '/relay/poll-stop',
-          { agent: agyAgent },
-          1500,
-        );
-
-        if (stopRes.shouldContinue && stopRes.prompt) {
-          return emit({
-            decision: 'continue',
-            reason: stopRes.prompt,
-          });
-        }
-        return emit({});
-      }
-
-      return emit({});
-    }
-
-    // ---------------- Claude Code (claude) ----------------
-    if (platform === 'claude') {
-      const claudeAgent: AgentId =
-        env.DEV_SQUAD_AGENT === 'gemini' ? 'gemini' : 'claude';
-
-      const report = async (
-        status: AgentRunStatus,
-        extra: { reason?: string; onlyIf?: AgentRunStatus[]; interrupted?: boolean } = {},
-      ): Promise<number> => {
-        await brokerRequest(
-          socketPath,
-          'POST',
-          '/agents/status',
-          { agent: claudeAgent, status, ...extra },
-          1500,
-        );
-        return emit({});
-      };
-
-      if (event === 'SessionStart') {
-        // Compaction re-fires SessionStart, possibly mid-turn: keep the current status.
-        return payload.source === 'compact' ? emit({}) : report('idle');
-      }
-
-      if (event === 'UserPromptSubmit') return report('busy');
-
-      if (event === 'PermissionRequest') {
-        const tool = typeof payload.tool_name === 'string' ? payload.tool_name : 'a tool';
-        return report('waiting', { reason: `Asking permission to use ${tool}` });
-      }
-
-      if (event === 'Notification') {
-        // Sent about a minute after a turn ended, so never let it hide a usage limit.
-        if (payload.notification_type === 'idle_prompt') {
-          return report('idle', { onlyIf: ['busy', 'waiting'] });
-        }
-        return report('waiting', {
-          reason: typeof payload.message === 'string' ? payload.message : 'Needs your answer',
-          onlyIf: ['starting', 'idle', 'busy'],
-        });
-      }
-
-      // The dialog was answered. Runs in the background, so it may arrive after Stop.
-      if (event === 'PostToolUse' || event === 'PostToolUseFailure') {
-        return report('busy', { onlyIf: ['waiting'] });
-      }
-
-      if (event === 'Interrupt') {
-        return report('idle', { reason: 'Interrupted', interrupted: true });
-      }
-
-      if (event === 'StopFailure') {
-        const error = typeof payload.error === 'string' ? payload.error : 'unknown';
-        if (error === 'max_output_tokens' || error === 'invalid_request') {
-          return report('idle', { reason: LIMIT_REASONS[error] });
-        }
-        return report('limited', { reason: LIMIT_REASONS[error] ?? 'Stopped by an API error' });
-      }
-
-      if (event === 'SessionEnd') {
-        // /clear and /resume start a new session straight away.
-        if (payload.reason === 'clear' || payload.reason === 'resume') return emit({});
-        return report('offline', { reason: 'Exited' });
-      }
-
-      if (event === 'Stop') {
-        // Continued turns (stop_hook_active) poll too: the hop cap prevents endless relays.
-        const stopRes = await brokerRequest<PollStopResult>(
-          socketPath,
-          'POST',
-          '/relay/poll-stop',
-          { agent: claudeAgent },
-          1500,
-        );
-
-        if (stopRes.shouldContinue && stopRes.prompt) {
-          return emit({
-            decision: 'block',
-            reason: stopRes.prompt,
-          });
-        }
-        return emit({});
-      }
-
-      return emit({});
-    }
-
-    return emit({});
+    const handle = PLATFORMS.get(platform);
+    // Await here, so that a failure is caught below.
+    return handle ? await handle({ event, payload, socketPath, lineup, env, emit }) : emit({});
   } catch {
     // Hard fail-open guarantee: never block or crash an agent turn
     return emit({});

@@ -2,6 +2,8 @@ import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { ENGINES } from '../engines/index.js';
+import { locateBinary } from '../shared/locate-binary.js';
 import { getBrokerSocketPath, getRuntimeDir, getStateRoot } from '../shared/paths.js';
 
 export interface DoctorCheck {
@@ -15,54 +17,7 @@ export interface DoctorReport {
   checks: DoctorCheck[];
 }
 
-export function locateBinary(name: string): {
-  found: boolean;
-  path?: string;
-  danglingSymlink?: boolean;
-} {
-  const candidates: string[] = [];
-  const pathEnv = process.env.PATH || '';
-  for (const dir of pathEnv.split(path.delimiter)) {
-    if (dir) candidates.push(path.join(dir, name));
-  }
-  const home = os.homedir();
-  candidates.push(
-    path.join(home, '.local', 'bin', name),
-    path.join(home, '.claude', 'local', name),
-    path.join('/usr/local/bin', name),
-    path.join('/usr/bin', name),
-  );
 
-  let firstDanglingSymlink: string | undefined;
-
-  for (const candidate of candidates) {
-    try {
-      const stat = fs.statSync(candidate);
-      if (stat.isFile()) {
-        fs.accessSync(candidate, fs.constants.X_OK);
-        return { found: true, path: candidate };
-      }
-    } catch {
-      try {
-        const lstat = fs.lstatSync(candidate);
-        if (lstat.isSymbolicLink() && !firstDanglingSymlink) {
-          firstDanglingSymlink = candidate;
-        }
-      } catch {
-        // continue
-      }
-    }
-  }
-  if (firstDanglingSymlink) {
-    return { found: true, path: firstDanglingSymlink, danglingSymlink: true };
-  }
-  return { found: false };
-}
-
-/**
- * Opens a local 0600 HTML launcher file in the user's browser without putting any secret login
- * ticket in command-line arguments (which are world-readable via `ps`).
- */
 export function openLocalLauncher(launcherPath: string): boolean {
   if (process.env.DEV_SQUAD_NO_BROWSER === '1') {
     return false;
@@ -99,6 +54,19 @@ export function openLocalLauncher(launcherPath: string): boolean {
   }
 }
 
+function kittyMapsShiftEnter(): boolean {
+  const configDir =
+    process.env.KITTY_CONFIG_DIRECTORY ??
+    path.join(process.env.XDG_CONFIG_HOME ?? path.join(os.homedir(), '.config'), 'kitty');
+  try {
+    return /^\s*map\s+shift\+(?:enter|return)\s/m.test(
+      fs.readFileSync(path.join(configDir, 'kitty.conf'), 'utf8'),
+    );
+  } catch {
+    return false;
+  }
+}
+
 export function runDoctor(homeDir = os.homedir()): DoctorReport {
   const checks: DoctorCheck[] = [];
 
@@ -130,29 +98,28 @@ export function runDoctor(homeDir = os.homedir()): DoctorReport {
     });
   }
 
-  // 3. Antigravity (agy)
-  const agyLoc = locateBinary('agy');
-  checks.push({
-    name: 'Antigravity CLI (agy)',
-    status: agyLoc.found ? 'ok' : 'warn',
-    detail: agyLoc.found
-      ? `${agyLoc.path}${agyLoc.danglingSymlink ? ' (symlink present)' : ''}`
-      : 'Not found in PATH (use `dev-squad demo` for simulated mode)',
-  });
+  // 3. Agent CLIs
+  for (const { label, binary } of Object.values(ENGINES)) {
+    if (!binary) continue;
+    const loc = locateBinary(binary);
+    checks.push({
+      name: `${label} CLI (${binary})`,
+      status: loc.found ? 'ok' : 'warn',
+      detail: loc.found
+        ? `${loc.path}${loc.danglingSymlink ? ' (symlink present; target not readable here)' : ''}`
+        : 'Not found in PATH (`dev-squad demo` works without it)',
+    });
+  }
 
-  // 4. Claude Code (claude)
-  const claudeLoc = locateBinary('claude');
-  checks.push({
-    name: 'Claude Code CLI (claude)',
-    status: claudeLoc.found ? 'ok' : 'warn',
-    detail: claudeLoc.found
-      ? `${claudeLoc.path}${
-          claudeLoc.danglingSymlink
-            ? ' (symlink present; target hidden by current sandbox)'
-            : ''
-        }`
-      : 'Not found (you can still run `dev-squad --twin-agy` or `dev-squad demo`)',
-  });
+  // 4. kitty ignores the mode tmux uses to ask for modified keys
+  if (process.env.KITTY_WINDOW_ID && !kittyMapsShiftEnter()) {
+    checks.push({
+      name: 'Shift+Enter in kitty',
+      status: 'warn',
+      detail:
+        'Sends plain Enter inside tmux. Use Ctrl+J or Alt+Enter, or add to kitty.conf: map shift+enter send_text all \\x1b[13;2u',
+    });
+  }
 
   // 5. Unix domain socket path length (< 108 bytes on Linux)
   const sampleSocket = getBrokerSocketPath('sq-12345678');

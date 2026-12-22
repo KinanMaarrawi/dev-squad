@@ -78,7 +78,7 @@ dev-squad doctor
 
 To pin a specific release version:
 ```bash
-curl -fsSL https://raw.githubusercontent.com/KinanMaarrawi/dev-squad/main/scripts/install.sh | DEV_SQUAD_VERSION=v0.2.0 sh
+curl -fsSL https://raw.githubusercontent.com/KinanMaarrawi/dev-squad/main/scripts/install.sh | DEV_SQUAD_VERSION=v1.0.0 sh
 ```
 
 *(Note: `install.sh` requires SHA-256 checksum verification by default using `sha256sum`, `shasum`, or `openssl`. On minimal containers lacking all three, set `DEV_SQUAD_SKIP_CHECKSUM=1` explicitly to opt out.)*
@@ -155,6 +155,8 @@ dev-squad demo
 ```
 - Launches two local simulated agents wired into the real Unix-socket Broker, Squad Blackboard, Git Collision Radar, and Web Flight Deck for offline testing and development.
 
+You can also pick any lineup explicitly with `dev-squad --lineup <name>` (`claude+agy`, `twin-agy`, or `demo`). Today `dev-squad` ships adapters for Claude Code (`claude`) and Antigravity (`agy`); see [CONTRIBUTING.md](CONTRIBUTING.md#add-an-agent-cli) if you want to wire in another MCP-capable agent CLI.
+
 ---
 
 ## Multi-Agent Playbooks
@@ -194,15 +196,16 @@ You can click directly into any of the 3 `tmux` panes with your mouse (to approv
 | :--- | :--- |
 | `Tab` | Autocomplete leading `/command` prefix, or cycle target: `[@BOTH ▸]` → `[@CLAUDE ▸]` → `[@GEMINI ▸]` |
 | `Enter` | Dispatch prompt or execute `/command` |
+| `Ctrl+J` / `Alt+Enter` / `Shift+Enter` | Insert a line break in multi-line input (`Ctrl+J` and `Alt+Enter` work in every terminal; `Shift+Enter` works when your terminal forwards modified Enter to `tmux` — in `kitty`, add `map shift+enter send_text all \x1b[13;2u` to `kitty.conf`, which `dev-squad doctor` checks). Pasted text also keeps its line breaks |
 | `Ctrl+Backspace` / `Alt+Backspace` | Delete previous word (also `Ctrl+W`; stops cleanly at spaces & path slashes) |
 | `Ctrl+Delete` / `Alt+D` | Delete next word forward |
 | `Ctrl+Left` / `Ctrl+Right` | Jump cursor backward / forward by word |
-| `Up` / `Down` | Navigate Cockpit input history (or scroll open Reader) |
+| `Up` / `Down` | Move between lines in multi-line input, then navigate Cockpit input history (or scroll open Reader) |
+| `Home` / `End` | Jump to start / end of the current line (also `Ctrl+A` / `Ctrl+E`) |
 | `PageUp` / `PageDown` | Scroll the live Peer & Operator Feed (or open Reader) |
 | `Esc` / `q` | Close the full-pane `/msg` or `/board` Reader modal |
-| `Ctrl+A` / `Ctrl+E` | Jump cursor to start / end of input |
 | `Ctrl+K` / `Ctrl+U` | Delete to end of line / clear entire input line |
-| `Ctrl+C` | Clear input line (if non-empty), close Reader, or shut down session (if empty) |
+| `Ctrl+C` | Clear input line (if non-empty), close Reader, or press twice on an empty line to end the session (same for `Ctrl+D`) |
 
 ### Inline Routing & Slash Commands
 | Input | Description |
@@ -227,7 +230,8 @@ You can click directly into any of the 3 `tmux` panes with your mouse (to approv
 | `/focus <claude\|gemini>` | Move `tmux` focus to top-left or top-right native TUI pane |
 | `/status` | Flash live agent states, claim counts, queue depth, and hop gauge |
 | `/help` | Open full Command Reference in the scrollable Reader |
-| `/quit` | Cleanly shut down Broker, Web server, and `tmux` session (aliases: `/exit`, `/q`) |
+| `/detach` | Disconnect your terminal while leaving the agents and broker running (`dev-squad attach` returns) |
+| `/exit [now]` | Safely end Broker, Web server, and `tmux` session — warns if agents are working, waiting on a dialog, or have queued prompts; pass `/exit now` to skip the check (aliases: `/quit`, `/q`) |
 
 ---
 
@@ -240,6 +244,7 @@ Every session starts a private localhost web dashboard (`http://127.0.0.1:<port>
 - **Pending Prompt Queue:** Prompts dispatched to a `BUSY` or `WAITING` agent queue automatically instead of pasting mid-turn or accidentally answering an open permission dialog, with 1-click **Send Now** and **Cancel** controls.
 - **Live Highlighted Multi-Line Composer:** Auto-expanding `<textarea>` with live token highlighting (`/commands`, red unknown commands, `@targets`, args, and file paths), `Tab` command autocomplete, `Shift+Enter` wrapping, and `Ctrl+Backspace` word deletion.
 - **Git Territory & Collision Radar + Blackboard:** Live `git status` territory tracking and expandable Blackboard contracts/findings.
+- **Safe Session Exit:** End a session directly from Flight Deck via the topbar **End session** button or `/exit` (`/quit`, `/q`, or `/exit now` to skip the unfinished-work check). Active agents or queued prompts trigger a confirmation dialog listing blockers before shutting down, and Flight Deck transitions into a calm read-only **Session ended** archive state once closed.
 
 ---
 
@@ -267,14 +272,15 @@ Usage:
   dev-squad demo [options]    Launch local simulated squad for offline testing
   dev-squad web [--no-open]   Open Web Flight Deck with a fresh single-use sign-in link
   dev-squad status            Inspect active session status, claims, queue, hops & radar
-  dev-squad attach            Re-attach to the active tmux squad session for this workspace
-  dev-squad stop [--all]      Cleanly stop active dev-squad session(s)
+  dev-squad attach            Re-attach to the active tmux squad session (recovers agent panes even if the Cockpit/broker crashed)
+  dev-squad exit [--all]      End the active dev-squad session(s) (alias: stop)
   dev-squad install           Install ~/.local/bin/dev-squad and ~/.gemini/config/plugins/dev-squad
   dev-squad uninstall [--purge] Remove global CLI wrapper & plugin (--purge removes install/session dirs)
   dev-squad doctor            Verify Node 22, tmux, claude, agy, socket paths & plugin setup
 
 Launch Options:
   --twin, --twin-agy          Run two independent Antigravity (agy --no-server) panes (Core + Surface)
+  --lineup <name>             Pick a lineup by name: claude+agy (default), twin-agy, demo
   --demo                      Run local simulated agents connected to the real Broker
   --conserve, --shield        Start with Quota-Shield ON (Claude only wakes on /review or @claude)
   --hops <n>                  Set auto-relay hop cap (default: 4)
@@ -293,7 +299,8 @@ Launch Options:
 ```text
 dev-squad/
 ├── src/
-│   ├── shared/       # Pinned protocol types, XDG/socket paths, Git Collision Radar, Playbooks
+│   ├── engines/      # EngineAdapter interface, registry & per-CLI launch adapters
+│   ├── shared/       # Pinned protocol types, LINEUPS, XDG/socket paths, Git Collision Radar, Playbooks
 │   ├── broker/       # Atomic session/JSONL state store, hop+shield relay engine, Unix+Web server
 │   ├── mcp/          # Dual-framing (NDJSON + Content-Length) stdio JSON-RPC 2.0 MCP server
 │   ├── hooks/        # Fail-open (1500ms cap) Claude Code & Antigravity lifecycle hook handler
@@ -303,6 +310,7 @@ dev-squad/
 │   └── cli/          # CLI entry, session bootstrap, local simulator, doctor & installer
 ├── scripts/
 │   └── install.mjs   # Global CLI wrapper & Antigravity plugin installer
+├── CONTRIBUTING.md   # Contributor guide, code map & adding an agent CLI adapter
 └── tests/
     ├── core.test.ts        # Unit tests: broker, SSE, relay, Quota-Shield, radar, MCP & hooks
     └── integration.test.ts # E2E tests: isolated tmux -L 3-pane session, Web UI, /baton & installer

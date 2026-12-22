@@ -28,6 +28,8 @@ jobs:
 
       - name: Install tmux (macOS)
         if: runner.os == 'macOS'
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
         run: brew install tmux
 
       - name: Setup Node.js 22

@@ -8,7 +8,13 @@ import {
   getSessionsDir,
   resolveActiveSession,
 } from '../shared/paths.js';
-import type { SessionSnapshot, SquadLineup } from '../shared/protocol.js';
+import {
+  DEFAULT_LINEUP,
+  LINEUPS,
+  type SessionSnapshot,
+  type SquadLineup,
+  parseLineup,
+} from '../shared/protocol.js';
 import { TmuxController } from '../tmux/controller.js';
 import { launchSquadSession, runEmbeddedCockpitHost } from './bootstrap.js';
 import { formatDoctorReport, openLocalLauncher, runDoctor } from './doctor.js';
@@ -34,7 +40,7 @@ function readPackageVersion(): string {
       // try next candidate
     }
   }
-  return '0.2.0';
+  return 'unknown';
 }
 
 function printHelp(): void {
@@ -47,13 +53,14 @@ Usage:
   dev-squad web [--no-open]   Open Web Flight Deck with a fresh single-use sign-in link
   dev-squad status            Inspect active session status, claims, queue, hops & radar
   dev-squad attach            Re-attach to the active tmux squad session for this workspace
-  dev-squad stop [--all]      Cleanly stop active dev-squad session(s)
+  dev-squad exit [--all]      End the active dev-squad session(s) (alias: stop)
   dev-squad install           Install ~/.local/bin/dev-squad and ~/.gemini/config/plugins/dev-squad
   dev-squad uninstall [--purge] Remove global CLI wrapper & plugin (--purge removes saved sessions/install dir)
   dev-squad doctor            Verify Node 22, tmux, claude, agy, socket paths & plugin setup
 
 Launch Options:
   --twin, --twin-agy          Run two independent Antigravity (agy --no-server) panes (Core + Surface)
+  --lineup <name>             Pick a lineup by name: claude+agy (default), twin-agy, demo
   --demo                      Run local simulated agents connected to the real Broker
   --conserve, --shield        Start with Quota-Shield ON (Claude only wakes on /review or @claude)
   --hops <n>                  Set auto-relay hop cap (default: 4)
@@ -209,6 +216,30 @@ function listRecordedSessions(): RecordedSessionMeta[] {
   return out;
 }
 
+/** Agents outlive a crashed Cockpit: find their tmux session without asking the broker. */
+function findSurvivingTmux(
+  workspaceRoot: string,
+  tmuxSocketName?: string,
+  sessionId?: string,
+): TmuxController | undefined {
+  const root = safeRealpath(workspaceRoot);
+  for (const meta of listRecordedSessions()) {
+    if (sessionId ? meta.sessionId !== sessionId : !meta.workspaceRoot) continue;
+    if (!sessionId && safeRealpath(meta.workspaceRoot!) !== root) continue;
+    if (!meta.tmuxSessionName) continue;
+    const tmux = new TmuxController(meta.tmuxSessionName, tmuxSocketName ?? meta.tmuxSocketName);
+    if (tmux.hasSession()) return tmux;
+  }
+  return undefined;
+}
+
+function attachWithoutBroker(tmux: TmuxController): number {
+  console.error(
+    '\x1b[33m⚠ The Cockpit has stopped, but your agents are still running.\x1b[0m Messages between them, the queue and the web dashboard are off. Finish up in their panes, then run `dev-squad exit` and start a new session.',
+  );
+  return tmux.attachInteractive();
+}
+
 async function stopSingleRecordedSession(
   meta: RecordedSessionMeta,
   explicitTmuxSocket?: string,
@@ -328,6 +359,7 @@ const KNOWN_SUBCOMMANDS = new Set([
   'web',
   'status',
   'attach',
+  'exit',
   'stop',
   'install',
   'uninstall',
@@ -337,7 +369,7 @@ const KNOWN_SUBCOMMANDS = new Set([
   '_sim',
 ]);
 
-const LAUNCH_VALUE_FLAGS = new Set(['--hops', '--web-port', '--tmux-socket']);
+const LAUNCH_VALUE_FLAGS = new Set(['--lineup', '--hops', '--web-port', '--tmux-socket']);
 const LAUNCH_BOOL_FLAGS = new Set([
   '--twin',
   '--twin-agy',
@@ -418,8 +450,7 @@ export async function runCli(argv: string[] = process.argv.slice(2)): Promise<nu
     const workspaceRoot = getFlagValue(argv, '--workspace') || process.cwd();
     const tmuxSessionName = getFlagValue(argv, '--tmux-session') || 'dev-squad';
     const lineupRaw = getFlagValue(argv, '--lineup');
-    const lineup: SquadLineup =
-      lineupRaw === 'twin-agy' || lineupRaw === 'demo' ? lineupRaw : 'claude+agy';
+    const lineup = parseLineup(lineupRaw) ?? DEFAULT_LINEUP;
     const maxHops = Number(getFlagValue(argv, '--max-hops') || '4') || 4;
     const conserveClaude = hasFlag(argv, '--conserve', '--shield');
     const noWeb = hasFlag(argv, '--no-web');
@@ -600,6 +631,8 @@ export async function runCli(argv: string[] = process.argv.slice(2)): Promise<nu
     }
     const active = resolveActiveSession({ workspaceRoot: process.cwd() });
     if (!active) {
+      const survivor = findSurvivingTmux(process.cwd(), getFlagValue(argv, '--tmux-socket'));
+      if (survivor) return attachWithoutBroker(survivor);
       console.error('No active dev-squad session found for this workspace.');
       return 1;
     }
@@ -611,6 +644,12 @@ export async function runCli(argv: string[] = process.argv.slice(2)): Promise<nu
         '/snapshot',
       );
     } catch (err) {
+      const survivor = findSurvivingTmux(
+        process.cwd(),
+        getFlagValue(argv, '--tmux-socket'),
+        active.sessionId,
+      );
+      if (survivor) return attachWithoutBroker(survivor);
       console.error(
         `Session ${active.sessionId} broker socket is unresponsive (${
           err instanceof Error ? err.message : String(err)
@@ -635,12 +674,12 @@ export async function runCli(argv: string[] = process.argv.slice(2)): Promise<nu
     return tmux.attachInteractive();
   }
 
-  if (first === 'stop') {
+  if (first === 'exit' || first === 'stop') {
     const argErr = validatePublicArgs(
       argv,
       new Set(['--tmux-socket']),
       new Set(['--all']),
-      'stop',
+      first,
     );
     if (argErr) {
       console.error(argErr);
@@ -666,7 +705,15 @@ export async function runCli(argv: string[] = process.argv.slice(2)): Promise<nu
     return 1;
   }
 
-  let lineup: SquadLineup = 'claude+agy';
+  const lineupFlag = getFlagValue(argv, '--lineup');
+  const namedLineup = parseLineup(lineupFlag);
+  if (lineupFlag !== undefined && !namedLineup) {
+    console.error(
+      `Unknown lineup "${lineupFlag}". Available: ${Object.keys(LINEUPS).join(', ')}.`,
+    );
+    return 1;
+  }
+  let lineup: SquadLineup = namedLineup ?? DEFAULT_LINEUP;
   if (first === 'twin' || hasFlag(argv, '--twin', '--twin-agy')) {
     lineup = 'twin-agy';
   } else if (first === 'demo' || hasFlag(argv, '--demo')) {

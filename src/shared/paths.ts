@@ -8,6 +8,16 @@ export interface ResolvedActiveSession {
   socketPath: string;
 }
 
+/** Another user could have created a predictable path in the shared temp folder first. */
+function requirePrivateDir(dir: string): void {
+  if (!process.getuid) return;
+  const stat = fs.lstatSync(dir);
+  if (!stat.isDirectory() || stat.uid !== process.getuid()) {
+    throw new Error(`Directory ${dir} is not owned by the current user`);
+  }
+  if ((stat.mode & 0o077) !== 0) fs.chmodSync(dir, 0o700);
+}
+
 export function getStateRoot(): string {
   if (process.env.DEV_SQUAD_STATE_DIR) {
     return process.env.DEV_SQUAD_STATE_DIR;
@@ -23,6 +33,7 @@ export function getStateRoot(): string {
       `dev-squad-state-${process.getuid?.() ?? 0}`,
     );
     fs.mkdirSync(fallback, { recursive: true, mode: 0o700 });
+    requirePrivateDir(fallback);
     return fallback;
   }
 }
@@ -56,14 +67,7 @@ export function getRuntimeDir(): string {
         : osTmpCandidate;
   }
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  if (inSharedTmp && process.getuid) {
-    // Another user could have created this predictable path first.
-    const stat = fs.lstatSync(dir);
-    if (!stat.isDirectory() || stat.uid !== process.getuid()) {
-      throw new Error(`Runtime directory ${dir} is not owned by the current user`);
-    }
-    if ((stat.mode & 0o077) !== 0) fs.chmodSync(dir, 0o700);
-  }
+  if (inSharedTmp) requirePrivateDir(dir);
   return dir;
 }
 

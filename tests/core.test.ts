@@ -12,10 +12,11 @@ import { SessionStateStore } from '../src/broker/state.js';
 import { runHookCli } from '../src/hooks/handler.js';
 import { JsonRpcStdioTransport } from '../src/mcp/jsonrpc.js';
 import { runMcpStdioServer } from '../src/mcp/server.js';
-import { resolveActiveSession } from '../src/shared/paths.js';
+import { getStateRoot, resolveActiveSession } from '../src/shared/paths.js';
 import { executePlaybook } from '../src/shared/playbooks.js';
 import { scanGitRadar } from '../src/shared/git-radar.js';
 import {
+  LINEUPS,
   type AgentState,
   type BoardItem,
   type PaneProbe,
@@ -23,11 +24,17 @@ import {
   type RelayState,
   type SessionSnapshot,
   type WakeRequest,
+  parseLineup,
   pathsOverlap,
 } from '../src/shared/protocol.js';
 import { TmuxController, buildTmuxEnv } from '../src/tmux/controller.js';
 import { classifyPaneScreen, injectPromptIntoPane, probePane } from '../src/tmux/injector.js';
 import { buildClaudeHookSettings } from '../src/hooks/claude-settings.js';
+import { applyRawKeystrokeChunk, createInitialEditorState } from '../src/cockpit/app.js';
+import { handleCockpitInput } from '../src/cockpit/commands.js';
+import { wrapHighlightedText } from '../src/cockpit/render.js';
+import { ENGINES } from '../src/engines/index.js';
+import type { SessionEndResult } from '../src/shared/session-end.js';
 import { COMMANDS, completeCommand, findCommand, tokenizeInput } from '../src/shared/commands.js';
 
 async function signIn(loginUrl: string): Promise<string> {
@@ -50,7 +57,9 @@ describe('dev-squad core: broker, relay, quota-shield, radar, MCP, and hooks', (
   let origRuntimeDir: string | undefined;
 
   before(() => {
-    tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsq-core-'));
+    // Prefer /tmp over macOS's long /var/folders/.../T so Unix & tmux sockets stay << 104 bytes.
+    const tmpBase = fs.existsSync('/tmp') ? '/tmp' : os.tmpdir();
+    tmpRoot = fs.mkdtempSync(path.join(tmpBase, 'dsq-core-'));
     origStateDir = process.env.DEV_SQUAD_STATE_DIR;
     origRuntimeDir = process.env.DEV_SQUAD_RUNTIME_DIR;
     process.env.DEV_SQUAD_STATE_DIR = path.join(tmpRoot, 'state');
@@ -1175,6 +1184,170 @@ describe('dev-squad core: broker, relay, quota-shield, radar, MCP, and hooks', (
     assert.equal(kinds('/spl'), 'command=/spl');
     assert.equal(kinds('/spl x'), 'unknown-command=/spl text=x');
     assert.equal(kinds(''), '');
+  });
+
+  it('ends a session only when nothing is unfinished or the user confirms', async () => {
+    let ended = 0;
+    let quits = 0;
+    const broker = await startBrokerServer({
+      sessionId: 'core-end-session',
+      workspaceRoot: tmpRoot,
+      tmuxSessionName: 't-end',
+      enableWebPort: 0,
+      onEndSession: async () => {
+        ended++;
+        await broker.close();
+      },
+    });
+    const end = (body: unknown) =>
+      brokerRequest<SessionEndResult>(broker.socketPath, 'POST', '/session/end', body);
+    const type = (line: string) =>
+      handleCockpitInput(line, {
+        socketPath: broker.socketPath,
+        currentTarget: 'both',
+        setTarget: () => {},
+        dispatchPrompt: async () => ({ delivered: true }),
+        requestQuit: () => {
+          quits++;
+        },
+      });
+    try {
+      const unsigned = await fetch(`${broker.webUrl}/session/end`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{"confirm":true}',
+      });
+      assert.equal(unsigned.status, 401);
+
+      broker.store.setAgentStatus('claude', 'busy');
+      const refused = await end({});
+      assert.equal(refused.ending, false);
+      assert.match(refused.blockers.join(), /is working/);
+      assert.equal((await end({ confirm: 'true' })).ending, false, 'only a real boolean confirms');
+
+      const guarded = await type('/exit');
+      assert.ok(!guarded.quitting && guarded.flash.includes('/exit now'));
+      assert.ok(!(await type('/exit later')).quitting);
+      assert.equal(quits, 0);
+      assert.equal((await type('/quit now')).quitting, true);
+      broker.store.setAgentStatus('claude', 'idle');
+      assert.equal((await type('/exit')).quitting, true);
+      assert.equal(quits, 2);
+      assert.equal(ended, 0);
+
+      const cookie = await signIn(broker.createWebLoginUrl()!);
+      const events = await fetch(`${broker.webUrl}/events`, { headers: { cookie } });
+      broker.store.setAgentStatus('claude', 'busy');
+      assert.equal((await end({ confirm: true })).ending, true);
+      assert.match(await events.text(), /event: ended\ndata: \{\}/);
+      await until(() => !fs.existsSync(broker.socketPath), 'broker shutdown');
+      assert.equal(ended, 1);
+    } finally {
+      await broker.close();
+    }
+  });
+
+  it('edits several lines in the Cockpit and sends them as one prompt', () => {
+    const sent: string[] = [];
+    const feed = (ed: ReturnType<typeof createInitialEditorState>, keys: string) =>
+      applyRawKeystrokeChunk(ed, keys, { onSubmit: (line) => sent.push(line), onQuit: () => {} });
+    // Ctrl+J, Alt+Enter, then Shift+Enter in both encodings.
+    for (const key of ['\n', '\x1b\r', '\x1b[13;2u', '\x1b[27;2;13~']) {
+      const ed = createInitialEditorState(false);
+      feed(ed, `one${key}two`);
+      assert.equal(ed.inputBuffer, 'one\ntwo');
+      feed(ed, '\x1b[A!');
+      assert.equal(ed.inputBuffer, 'one!\ntwo', 'Up moves a line before it touches history');
+      feed(ed, '\x1b[B\x1b[H>');
+      assert.equal(ed.inputBuffer, 'one!\n>two');
+      feed(ed, '\r');
+      assert.equal(ed.inputBuffer, '');
+    }
+    assert.deepEqual(sent, Array(4).fill('one!\n>two'));
+
+    const pasted = createInitialEditorState(false);
+    feed(pasted, '\x1b[200~a\r\n\r\nb\tc\x1b[201~');
+    assert.equal(pasted.inputBuffer, 'a\n\nb  c');
+    assert.equal(sent.length, 4, 'a paste never submits');
+
+    const { lines, totalCodePoints } = wrapHighlightedText('ab\n\ncd\n', 20, 20);
+    assert.equal(totalCodePoints, 7);
+    assert.deepEqual(lines.map((l) => [l.startCp, l.endCp, l.cols]), [[0, 3, 2], [3, 4, 0], [4, 7, 2], [7, 7, 0]]);
+    assert.ok(!lines.some((l) => l.ansi.includes('\n')));
+  });
+
+  it('starts either engine in either slot and refuses a foreign temp state folder', () => {
+    for (const [name, slots] of Object.entries(LINEUPS)) {
+      assert.equal(parseLineup(name), name);
+      for (const id of ['claude', 'gemini'] as const) {
+        assert.equal(slots[id].id, id);
+        assert.equal(ENGINES[slots[id].engine].id, slots[id].engine);
+      }
+    }
+    assert.equal(parseLineup('toString'), undefined);
+    assert.equal(parseLineup(undefined), undefined);
+
+    const bin = path.join(tmpRoot, 'engine-bin');
+    const home = path.join(tmpRoot, 'engine-home');
+    const sessionDir = path.join(tmpRoot, "it's a session");
+    fs.mkdirSync(bin);
+    fs.mkdirSync(path.join(home, '.local'), { recursive: true });
+    fs.writeFileSync(path.join(bin, 'claude'), '#!/bin/sh\necho 2.1.0\n', { mode: 0o755 });
+    const saved = { ...process.env };
+    try {
+      process.env.PATH = `${bin}:${saved.PATH}`;
+      const command = ENGINES.claude.buildCommand({
+        agent: 'gemini',
+        sessionId: 'sq-engine',
+        sessionDir,
+        socketPath: '/tmp/x.sock',
+        workspaceRoot: tmpRoot,
+        lineup: 'claude+agy',
+        nodeBin: process.execPath,
+        distRoot: '/dist',
+      });
+      const [, , config] = execFileSync('sh', ['-c', `printf '%s\\n' ${command}`], { encoding: 'utf8' }).split('\n');
+      const mcp = JSON.parse(fs.readFileSync(config!, 'utf8'));
+      assert.equal(mcp.mcpServers['dev-squad'].env.DEV_SQUAD_AGENT, 'gemini');
+
+      // ~/.local/state cannot be created, so the shared temp folder is used.
+      fs.writeFileSync(path.join(home, '.local', 'state'), 'not a folder');
+      const tmp = path.join(tmpRoot, 'shared-tmp');
+      const planted = path.join(tmp, `dev-squad-state-${process.getuid!()}`);
+      fs.mkdirSync(path.join(tmp, 'elsewhere'), { recursive: true });
+      fs.symlinkSync(path.join(tmp, 'elsewhere'), planted);
+      delete process.env.DEV_SQUAD_STATE_DIR;
+      process.env.HOME = home;
+      process.env.TMPDIR = tmp;
+      assert.throws(() => getStateRoot(), /not owned/);
+      fs.unlinkSync(planted);
+      fs.mkdirSync(planted, { mode: 0o755 });
+      assert.equal(getStateRoot(), planted);
+      assert.equal(fs.statSync(planted).mode & 0o777, 0o700);
+    } finally {
+      process.env = saved;
+    }
+  });
+
+  it('needs a second Ctrl+C or Ctrl+D on an empty input to exit', () => {
+    for (const key of ['\x03', '\x04']) {
+      const ed = createInitialEditorState(false);
+      let quits = 0;
+      const press = () =>
+        applyRawKeystrokeChunk(ed, key, {
+          onSubmit: () => {},
+          onQuit: () => {
+            quits++;
+          },
+        });
+      assert.deepEqual(press(), { needsPaint: true, quitting: false });
+      assert.match(ed.statusFlash, /again to end the session/);
+      ed.quitArmedUntil = 0; // the window passed
+      press();
+      assert.equal(quits, 0);
+      press();
+      assert.equal(quits, 1);
+    }
   });
 
   it('handles fragmented Content-Length headers, rejects oversized frames, and bounds message history', async () => {

@@ -201,7 +201,7 @@ function readServerVersion(): string {
       // try next candidate
     }
   }
-  return '0.2.0';
+  return 'unknown';
 }
 
 export async function runMcpStdioServer(

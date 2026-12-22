@@ -2,7 +2,15 @@ import { COMMANDS } from '../shared/commands.js';
 import type { SessionSnapshot } from '../shared/protocol.js';
 
 function escapeHtmlJson(value: unknown): string {
-  return JSON.stringify(value).replace(/</g, '\\u003c');
+  return JSON.stringify(value).replace(/[<>&\u2028\u2029]/g, (ch) => {
+    switch (ch) {
+      case '<': return '\\u003c';
+      case '>': return '\\u003e';
+      case '&': return '\\u0026';
+      case '\u2028': return '\\u2028';
+      default: return '\\u2029';
+    }
+  });
 }
 
 function escapeHtmlText(value: string): string {
@@ -10,7 +18,8 @@ function escapeHtmlText(value: string): string {
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }
 
 export function renderMissionControlHtml(initialSnapshot: SessionSnapshot): string {
@@ -23,6 +32,7 @@ export function renderMissionControlHtml(initialSnapshot: SessionSnapshot): stri
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="referrer" content="no-referrer" />
   <title>dev-squad · Flight Deck (${safeTitleSession})</title>
   <style>
     :root {
@@ -94,7 +104,7 @@ export function renderMissionControlHtml(initialSnapshot: SessionSnapshot): stri
 
     .shell {
       display: grid;
-      grid-template-rows: auto auto 1fr auto auto;
+      grid-template-rows: auto auto 1fr auto auto auto;
       height: 100vh;
       max-width: 1640px;
       margin: 0 auto;
@@ -183,6 +193,12 @@ export function renderMissionControlHtml(initialSnapshot: SessionSnapshot): stri
       color: var(--sig-conflict);
       border-color: rgba(251, 113, 133, 0.36);
       background: var(--sig-conflict-soft);
+    }
+
+    .pill.ended {
+      color: var(--ink-tertiary);
+      border-color: var(--deck-edge);
+      background: var(--deck-raised);
     }
 
     .dot {
@@ -449,6 +465,29 @@ export function renderMissionControlHtml(initialSnapshot: SessionSnapshot): stri
 
     button.primary:hover:not(:disabled) {
       background: #204646;
+    }
+
+    button.end-session-btn {
+      color: var(--ink-secondary);
+      background: transparent;
+      border-color: var(--deck-edge);
+    }
+
+    button.end-session-btn:hover:not(:disabled) {
+      color: #fecdd3;
+      background: var(--sig-conflict-soft);
+      border-color: rgba(251, 113, 133, 0.42);
+    }
+
+    button.danger {
+      background: rgba(251, 113, 133, 0.16);
+      border-color: rgba(251, 113, 133, 0.48);
+      color: #ffe4e6;
+    }
+
+    button.danger:hover:not(:disabled) {
+      background: rgba(251, 113, 133, 0.26);
+      border-color: rgba(251, 113, 133, 0.68);
     }
 
     /* Main Workspace Columns */
@@ -875,6 +914,174 @@ export function renderMissionControlHtml(initialSnapshot: SessionSnapshot): stri
       color: var(--sig-omega);
     }
 
+    .toast.warn {
+      color: var(--sig-warn);
+    }
+
+    .toast.error {
+      color: var(--sig-conflict);
+    }
+
+    /* Calm Session Ended Banner */
+    .ended-banner {
+      background: var(--deck-panel);
+      border: 1px solid var(--deck-edge-strong);
+      border-radius: 10px;
+      padding: 12px 16px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+
+    .ended-banner[hidden] { display: none; }
+
+    .ended-banner-title {
+      font-weight: 600;
+      font-size: 14px;
+      color: var(--ink-primary);
+      letter-spacing: -0.01em;
+    }
+
+    .ended-banner-copy {
+      font-size: 13px;
+      color: var(--ink-secondary);
+      text-wrap: pretty;
+    }
+
+    .command-dock.is-ended {
+      opacity: 0.56;
+    }
+
+    .dispatch-input:disabled {
+      cursor: not-allowed;
+    }
+
+    /* Accessible Native <dialog> Modals (End Session, Baton Confirm, Help) */
+    dialog.modal-dialog {
+      padding: 0;
+      margin: auto;
+      width: min(480px, calc(100vw - 32px));
+      max-height: calc(100vh - 32px);
+      background: var(--deck-overlay);
+      color: var(--ink-primary);
+      border: 1px solid var(--deck-edge-strong);
+      border-radius: 12px;
+      overflow: hidden;
+      animation: dialog-in 160ms var(--ease-out);
+    }
+
+    dialog.modal-dialog.modal-dialog-wide {
+      width: min(640px, calc(100vw - 32px));
+    }
+
+    dialog.modal-dialog::backdrop {
+      background: rgba(7, 9, 12, 0.78);
+      backdrop-filter: blur(4px);
+    }
+
+    @keyframes dialog-in {
+      from { opacity: 0; transform: scale(0.97); }
+      to { opacity: 1; transform: scale(1); }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      dialog.modal-dialog { animation: none; }
+    }
+
+    .modal-body {
+      padding: 20px 22px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      max-height: calc(100vh - 32px);
+      overflow-y: auto;
+    }
+
+    .modal-title {
+      margin: 0;
+      font-size: 16px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+      color: var(--ink-primary);
+      text-wrap: balance;
+    }
+
+    .modal-desc {
+      margin: 0;
+      font-size: 13px;
+      line-height: 1.5;
+      color: var(--ink-secondary);
+      text-wrap: pretty;
+    }
+
+    .dialog-blockers {
+      margin: 0;
+      padding: 10px 12px 10px 26px;
+      border-radius: 8px;
+      background: var(--sig-warn-soft);
+      border: 1px solid rgba(245, 158, 11, 0.32);
+      color: #fde68a;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      line-height: 1.55;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .dialog-blockers[hidden] { display: none; }
+
+    .modal-actions {
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 8px;
+      margin-top: 4px;
+    }
+
+    .help-cmd-list {
+      margin: 0;
+      padding: 0;
+      list-style: none;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .help-cmd-row {
+      display: grid;
+      grid-template-columns: minmax(140px, 190px) 1fr;
+      gap: 10px;
+      align-items: baseline;
+      padding: 6px 8px;
+      border-radius: 6px;
+      background: var(--deck-panel);
+      border: 1px solid var(--deck-edge);
+      font-size: 12px;
+    }
+
+    .help-cmd-name {
+      font-family: var(--font-mono);
+      font-weight: 600;
+      color: var(--tok-cmd);
+      overflow-wrap: anywhere;
+    }
+
+    .help-cmd-desc {
+      color: var(--ink-secondary);
+    }
+
+    .auth-error {
+      margin: 0;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--sig-conflict);
+    }
+
+    .auth-error[hidden] { display: none; }
+
     .board-details summary, .expand-msg-btn {
       cursor: pointer;
       font-family: var(--font-mono);
@@ -978,6 +1185,7 @@ export function renderMissionControlHtml(initialSnapshot: SessionSnapshot): stri
       <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
         <span id="radar-alert-pill" class="pill"></span>
         <span id="sse-status" class="pill live"><span class="dot pulse"></span>SSE LIVE</span>
+        <button type="button" id="btn-end-session" class="mini-btn end-session-btn" title="End this dev-squad session">End session</button>
       </div>
     </header>
 
@@ -1039,7 +1247,17 @@ export function renderMissionControlHtml(initialSnapshot: SessionSnapshot): stri
       <div class="queue-items" id="queue-container"></div>
     </section>
 
-    <footer class="command-dock">
+    <section class="ended-banner" id="ended-banner" role="status" aria-live="polite" hidden>
+      <div>
+        <div class="ended-banner-title">Session ended</div>
+        <div class="ended-banner-copy">
+          The broker, web dashboard, and tmux session have stopped. Run <code class="tok-code">dev-squad</code> in your terminal to start a new session.
+        </div>
+      </div>
+      <span class="pill ended">READ-ONLY ARCHIVE</span>
+    </section>
+
+    <footer class="command-dock" id="command-dock">
       <div class="playbook-bar">
         <div class="target-group" role="group" aria-label="Dispatch Target">
           <button type="button" class="target-btn" data-target="both" aria-pressed="true">@both</button>
@@ -1069,7 +1287,7 @@ export function renderMissionControlHtml(initialSnapshot: SessionSnapshot): stri
             spellcheck="false"
           ></textarea>
         </div>
-        <button type="submit" class="primary" style="min-height:40px;padding:0 18px;">Dispatch ↵</button>
+        <button type="submit" id="btn-dispatch" class="primary" style="min-height:40px;padding:0 18px;">Dispatch ↵</button>
       </form>
 
       <div class="composer-hint-row">
@@ -1100,8 +1318,32 @@ export function renderMissionControlHtml(initialSnapshot: SessionSnapshot): stri
         />
         <button type="submit" class="primary">Sign In ↵</button>
       </form>
+      <p id="auth-unlock-error" class="auth-error" hidden></p>
     </div>
   </div>
+
+  <dialog id="confirm-dialog" class="modal-dialog" aria-labelledby="confirm-dialog-title" aria-describedby="confirm-dialog-desc">
+    <div class="modal-body">
+      <h2 id="confirm-dialog-title" class="modal-title">End session?</h2>
+      <p id="confirm-dialog-desc" class="modal-desc"></p>
+      <ul id="confirm-dialog-blockers" class="dialog-blockers" hidden></ul>
+      <div class="modal-actions">
+        <button type="button" id="btn-confirm-cancel" autofocus>Cancel</button>
+        <button type="button" id="btn-confirm-ok" class="danger">End session</button>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="help-dialog" class="modal-dialog modal-dialog-wide" aria-labelledby="help-dialog-title">
+    <div class="modal-body">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+        <h2 id="help-dialog-title" class="modal-title">Flight Deck Command Reference</h2>
+        <button type="button" id="btn-help-close" class="mini-btn" autofocus>Close</button>
+      </div>
+      <p class="modal-desc">Tab completes /commands or cycles @target when empty · Shift+Enter adds a newline · Ctrl+Backspace deletes a word.</p>
+      <ul id="help-cmd-list" class="help-cmd-list"></ul>
+    </div>
+  </dialog>
 
   <script>
     const COMMAND_SPECS = ${commandsJson};
@@ -1110,12 +1352,17 @@ export function renderMissionControlHtml(initialSnapshot: SessionSnapshot): stri
     let lastBoardSig = '';
     let lastFeedSig = '';
     let lastQueueSig = '';
+    let lastRadarSig = '';
+    const lastAgentSigs = { claude: '', gemini: '' };
     const expandedBoardIds = new Set();
     const expandedMsgIds = new Set();
     const promptHistory = [];
     let historyCursor = -1;
     let tabCycleIndex = 0;
     let lastTabPrefix = '';
+    let sessionEnded = false;
+    let endInFlight = false;
+    let toastTimer = null;
 
     // Scrub single-use ticket query param if still visible in URL bar
     if (window.location.search.includes('ticket=')) {
@@ -1128,7 +1375,8 @@ export function renderMissionControlHtml(initialSnapshot: SessionSnapshot): stri
       .replace(/&/g, '&amp;')
       .replace(/</g, '&lt;')
       .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;');
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
 
     const CMD_MAP = new Map();
     for (const spec of COMMAND_SPECS) {
@@ -1262,6 +1510,7 @@ export function renderMissionControlHtml(initialSnapshot: SessionSnapshot): stri
     }
 
     function setSignedOutState(locked) {
+      if (sessionEnded && locked) return;
       const overlay = el('auth-overlay');
       overlay.hidden = !locked;
       if (locked) {
@@ -1291,17 +1540,279 @@ export function renderMissionControlHtml(initialSnapshot: SessionSnapshot): stri
       return { target, prompt: rest, overridden: true };
     }
 
-    function confirmBatonAction() {
-      return window.confirm(
-        'Pass the baton now? This transfers all claimed file scopes to the surviving agent and activates Quota-Shield if retiring Claude.'
-      );
+    let activeConfirmCancel = null;
+    function closeConfirmDialog() {
+      if (activeConfirmCancel) {
+        activeConfirmCancel();
+      } else {
+        const dialog = el('confirm-dialog');
+        if (dialog && dialog.open) dialog.close();
+      }
     }
 
-    function showToast(text) {
+    function openConfirmDialog(opts) {
+      const dialog = el('confirm-dialog');
+      const titleEl = el('confirm-dialog-title');
+      const descEl = el('confirm-dialog-desc');
+      const listEl = el('confirm-dialog-blockers');
+      const cancelBtn = el('btn-confirm-cancel');
+      const okBtn = el('btn-confirm-ok');
+
+      closeConfirmDialog();
+
+      titleEl.textContent = opts.title || 'Confirm action';
+      descEl.textContent = opts.description || '';
+      listEl.replaceChildren();
+      const items = Array.isArray(opts.blockers) ? opts.blockers.filter(Boolean) : [];
+      if (items.length > 0) {
+        for (const item of items) {
+          const li = document.createElement('li');
+          li.textContent = String(item);
+          listEl.appendChild(li);
+        }
+        listEl.hidden = false;
+      } else {
+        listEl.hidden = true;
+      }
+
+      okBtn.textContent = opts.confirmLabel || 'Confirm';
+      okBtn.className = opts.destructive === false ? 'primary' : 'danger';
+      okBtn.disabled = false;
+      cancelBtn.disabled = false;
+
+      return new Promise((resolve) => {
+        let settled = false;
+        const finish = (accepted) => {
+          if (settled) return;
+          settled = true;
+          if (activeConfirmCancel === cancelPending) activeConfirmCancel = null;
+          dialog.removeEventListener('cancel', onCancel);
+          dialog.removeEventListener('click', onBackdrop);
+          cancelBtn.removeEventListener('click', onCancelClick);
+          okBtn.removeEventListener('click', onOkClick);
+          if (dialog.open) dialog.close();
+          resolve(accepted);
+        };
+        const cancelPending = () => finish(false);
+        activeConfirmCancel = cancelPending;
+
+        const onCancel = (ev) => {
+          ev.preventDefault();
+          finish(false);
+        };
+        const onCancelClick = () => finish(false);
+        const onOkClick = () => finish(true);
+        const onBackdrop = (ev) => {
+          if (ev.target === dialog) finish(false);
+        };
+
+        dialog.addEventListener('cancel', onCancel);
+        dialog.addEventListener('click', onBackdrop);
+        cancelBtn.addEventListener('click', onCancelClick);
+        okBtn.addEventListener('click', onOkClick);
+
+        if (typeof dialog.showModal === 'function') {
+          dialog.showModal();
+        } else {
+          dialog.setAttribute('open', '');
+        }
+        cancelBtn.focus();
+      });
+    }
+
+    function openHelpDialog() {
+      const dialog = el('help-dialog');
+      const listEl = el('help-cmd-list');
+      listEl.replaceChildren();
+      for (const spec of COMMAND_SPECS) {
+        const li = document.createElement('li');
+        li.className = 'help-cmd-row';
+
+        const nameSpan = document.createElement('span');
+        nameSpan.className = 'help-cmd-name';
+        const isWeb = (spec.surfaces || []).includes('web');
+        nameSpan.textContent = '/' + spec.name + (spec.args ? ' ' + spec.args : '');
+
+        const descSpan = document.createElement('span');
+        descSpan.className = 'help-cmd-desc';
+        const aliasPart = (spec.aliases || []).length > 0
+          ? ' (aliases: ' + spec.aliases.map((a) => '/' + a).join(', ') + ')'
+          : '';
+        descSpan.textContent = spec.description + aliasPart + (isWeb ? '' : ' [terminal only]');
+
+        li.appendChild(nameSpan);
+        li.appendChild(descSpan);
+        listEl.appendChild(li);
+      }
+      if (!dialog.open) {
+        if (typeof dialog.showModal === 'function') dialog.showModal();
+        else dialog.setAttribute('open', '');
+      }
+      el('btn-help-close').focus();
+    }
+
+    function confirmBatonAction() {
+      return openConfirmDialog({
+        title: 'Pass the baton?',
+        description: 'Transfers all claimed file scopes to the surviving agent and activates Quota-Shield if retiring Claude.',
+        confirmLabel: 'Pass baton',
+        destructive: false,
+      });
+    }
+
+    function collectVisibleBlockers() {
+      const blockers = [];
+      for (const id of ['claude', 'gemini']) {
+        const agent = snapshot.agents && snapshot.agents[id];
+        if (!agent) continue;
+        const name = (agent.profile && agent.profile.displayName) || id;
+        if (agent.status === 'busy') blockers.push(name + ' is working');
+        if (agent.status === 'waiting') blockers.push(name + ' is waiting for your answer');
+      }
+      const queued = (snapshot.queuedPrompts || []).length;
+      if (queued > 0) {
+        blockers.push(queued === 1 ? '1 prompt is queued' : (queued + ' prompts are queued'));
+      }
+      return blockers;
+    }
+
+    function enterSessionEndedState() {
+      if (sessionEnded) return;
+      sessionEnded = true;
+      endInFlight = false;
+
+      if (es) {
+        try { es.close(); } catch {}
+        es = null;
+      }
+
+      closeConfirmDialog();
+      const authOverlay = el('auth-overlay');
+      if (authOverlay) authOverlay.hidden = true;
+
+      const badge = el('sse-status');
+      badge.className = 'pill ended';
+      badge.textContent = 'SESSION ENDED';
+
+      el('ended-banner').hidden = false;
+      el('command-dock').classList.add('is-ended');
+      el('cmd-palette').hidden = true;
+
+      const input = el('prompt-input');
+      input.value = '';
+      input.disabled = true;
+      input.placeholder = 'Session ended — run dev-squad in your terminal to start a new session.';
+      el('composer-highlight').textContent = '';
+      el('composer-mode-badge').textContent = 'SESSION ENDED';
+      el('composer-mode-badge').style.color = 'var(--ink-muted)';
+
+      for (const id of [
+        'btn-end-session',
+        'btn-dispatch',
+        'btn-toggle-relay',
+        'btn-reset-hops',
+        'btn-quota-shield',
+        'btn-refresh-radar',
+      ]) {
+        const node = el(id);
+        if (node) node.disabled = true;
+      }
+      document.querySelectorAll('.target-btn, [data-playbook]').forEach((btn) => {
+        btn.disabled = true;
+      });
+
+      lastAgentSigs.claude = '';
+      lastAgentSigs.gemini = '';
+      lastQueueSig = '';
+      renderAgentCard('claude', 'card-claude', 'alpha');
+      renderAgentCard('gemini', 'card-gemini', 'omega');
+      renderQueueStrip();
+      showToast('Session ended.');
+    }
+
+    async function requestSessionEnd(opts) {
+      if (sessionEnded || endInFlight) return true;
+      const forceConfirm = Boolean(opts && opts.forceConfirm);
+      const fromButton = Boolean(opts && opts.fromButton);
+
+      try {
+        if (fromButton) {
+          const previewBlockers = collectVisibleBlockers();
+          const confirmed = await openConfirmDialog({
+            title: previewBlockers.length > 0 ? 'End active session?' : 'End session?',
+            description: previewBlockers.length > 0
+              ? 'Work is still in progress. Ending now will stop the broker, web dashboard, and tmux session.'
+              : 'Stops the broker, web dashboard, and tmux session for this workspace. Uncommitted git edits stay untouched.',
+            blockers: previewBlockers,
+            confirmLabel: 'End session',
+            destructive: true,
+          });
+          if (!confirmed) return true;
+          endInFlight = true;
+          const res = await apiPost('/session/end', { confirm: true });
+          if (res && res.ending) {
+            enterSessionEndedState();
+          }
+          return true;
+        }
+
+        if (forceConfirm) {
+          endInFlight = true;
+          const res = await apiPost('/session/end', { confirm: true });
+          if (res && res.ending) {
+            enterSessionEndedState();
+          }
+          return true;
+        }
+
+        endInFlight = true;
+        const probe = await apiPost('/session/end', { confirm: false });
+        endInFlight = false;
+
+        if (probe && probe.ending) {
+          enterSessionEndedState();
+          return true;
+        }
+
+        const blockers = Array.isArray(probe && probe.blockers) ? probe.blockers : [];
+        const confirmed = await openConfirmDialog({
+          title: 'End active session?',
+          description: 'Work is still in progress. Ending now will stop the broker, web dashboard, and tmux session.',
+          blockers,
+          confirmLabel: 'End session',
+          destructive: true,
+        });
+        if (!confirmed) {
+          showToast('Exit cancelled.');
+          return true;
+        }
+
+        endInFlight = true;
+        const confirmedRes = await apiPost('/session/end', { confirm: true });
+        if (confirmedRes && confirmedRes.ending) {
+          enterSessionEndedState();
+        }
+        return true;
+      } catch (err) {
+        endInFlight = false;
+        if (!sessionEnded) {
+          showToast('Error: ' + err.message, 'error');
+        }
+        return false;
+      } finally {
+        if (!sessionEnded) endInFlight = false;
+      }
+    }
+
+    function showToast(text, tone) {
       const node = el('toast-msg');
       node.textContent = text;
-      setTimeout(() => {
-        if (node.textContent === text) node.textContent = '';
+      node.className = tone === 'error' ? 'toast error' : tone === 'warn' ? 'toast warn' : 'toast';
+      if (toastTimer) clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => {
+        node.textContent = '';
+        node.className = 'toast';
+        toastTimer = null;
       }, 4500);
     }
 
@@ -1315,19 +1826,24 @@ export function renderMissionControlHtml(initialSnapshot: SessionSnapshot): stri
 
     function renderAgentCard(slot, containerId, accentClass) {
       const a = snapshot.agents[slot];
+      const sig = JSON.stringify([a, sessionEnded]);
+      if (sig === lastAgentSigs[slot]) return;
+      lastAgentSigs[slot] = sig;
+
       const profile = a.profile || { displayName: slot, roleTitle: '', badge: slot.toUpperCase() };
       const sm = statusMeta(a.status);
       const claims = (a.claimedFiles || []).length > 0
         ? a.claimedFiles.map((f) => '<span class="claim-chip">' + esc(f) + '</span>').join('')
         : '<span class="mono" style="font-size:11px;color:var(--ink-muted);">No claimed scope yet</span>';
 
+      const disAttr = sessionEnded ? ' disabled' : '';
       let actionBtns = '';
       if (a.status === 'limited') {
         const batonArg = slot === 'gemini' ? 'gemini->claude' : '';
-        actionBtns += '<button type="button" class="mini-btn rescue-btn" data-rescue-baton="' + esc(batonArg) + '">Pass /baton →</button>';
+        actionBtns += '<button type="button" class="mini-btn rescue-btn" data-rescue-baton="' + esc(batonArg) + '"' + disAttr + '>Pass /baton →</button>';
       }
       if (a.status === 'busy' || a.status === 'waiting' || a.status === 'limited') {
-        actionBtns += '<button type="button" class="mini-btn" data-mark-idle="' + esc(slot) + '" title="Reset stuck status to idle">Mark Idle</button>';
+        actionBtns += '<button type="button" class="mini-btn" data-mark-idle="' + esc(slot) + '" title="Reset stuck status to idle"' + disAttr + '>Mark Idle</button>';
       }
 
       let reasonBanner = '';
@@ -1354,7 +1870,7 @@ export function renderMissionControlHtml(initialSnapshot: SessionSnapshot): stri
           '</div>' +
           '<div class="agent-actions">' +
             actionBtns +
-            '<span class="' + sm.pillClass + '"><span class="dot' + (sm.dotPulse ? ' pulse' : '') + '"></span>' + esc(a.status.toUpperCase()) + '</span>' +
+            '<span class="' + sm.pillClass + '"><span class="dot' + (sm.dotPulse && !sessionEnded ? ' pulse' : '') + '"></span>' + esc(a.status.toUpperCase()) + '</span>' +
           '</div>' +
         '</div>' +
         '<div class="agent-role">' + esc(profile.roleTitle) + '</div>' +
@@ -1364,25 +1880,27 @@ export function renderMissionControlHtml(initialSnapshot: SessionSnapshot): stri
 
       cardNode.querySelectorAll('[data-mark-idle]').forEach((btn) => {
         btn.addEventListener('click', async () => {
+          if (sessionEnded) return;
           const targetSlot = btn.getAttribute('data-mark-idle');
           try {
             await apiPost('/agents/status', { agent: targetSlot, status: 'idle' });
             showToast('Marked ' + actorName(targetSlot) + ' IDLE');
           } catch (err) {
-            showToast('Error: ' + err.message);
+            showToast('Error: ' + err.message, 'error');
           }
         });
       });
 
       cardNode.querySelectorAll('[data-rescue-baton]').forEach((btn) => {
         btn.addEventListener('click', async () => {
-          if (!confirmBatonAction()) return;
+          if (sessionEnded) return;
+          if (!(await confirmBatonAction())) return;
           const batonArg = btn.getAttribute('data-rescue-baton') || '';
           try {
             const out = await apiPost('/playbook', { playbook: 'baton', arg: batonArg });
             showToast(out.summary || 'Baton passed');
           } catch (err) {
-            showToast('Error: ' + err.message);
+            showToast('Error: ' + err.message, 'error');
           }
         });
       });
@@ -1398,7 +1916,7 @@ export function renderMissionControlHtml(initialSnapshot: SessionSnapshot): stri
       }
       strip.hidden = false;
       el('queue-title').textContent = 'Pending Prompt Queue (' + queue.length + ')';
-      const sig = JSON.stringify([queue, snapshot.agents.claude.status, snapshot.agents.gemini.status]);
+      const sig = JSON.stringify([queue, snapshot.agents.claude.status, snapshot.agents.gemini.status, sessionEnded]);
       if (sig === lastQueueSig) return;
       lastQueueSig = sig;
 
@@ -1415,9 +1933,9 @@ export function renderMissionControlHtml(initialSnapshot: SessionSnapshot): stri
             '</div>' +
             '<div style="display:flex;gap:6px;flex-shrink:0;">' +
               '<button type="button" class="mini-btn primary" data-queue-send="' + esc(q.id) + '"' +
-                (dialogOpen ? ' disabled title="Resolve open dialog in tmux pane first"' : ' title="Inject immediately even while busy"') +
+                ((dialogOpen || sessionEnded) ? ' disabled title="' + (sessionEnded ? 'Session ended' : 'Resolve open dialog in tmux pane first') + '"' : ' title="Inject immediately even while busy"') +
               '>Send Now</button>' +
-              '<button type="button" class="mini-btn" data-queue-cancel="' + esc(q.id) + '">Cancel</button>' +
+              '<button type="button" class="mini-btn" data-queue-cancel="' + esc(q.id) + '"' + (sessionEnded ? ' disabled' : '') + '>Cancel</button>' +
             '</div>' +
           '</div>'
         );
@@ -1425,28 +1943,30 @@ export function renderMissionControlHtml(initialSnapshot: SessionSnapshot): stri
 
       container.querySelectorAll('[data-queue-send]').forEach((btn) => {
         btn.addEventListener('click', async () => {
+          if (sessionEnded) return;
           const id = btn.getAttribute('data-queue-send');
           try {
             const res = await apiPost('/queue/send', { id });
             if (res && res.delivered === false) {
-              showToast('Blocked: ' + (res.reason || 'dialog open in pane'));
+              showToast('Blocked: ' + (res.reason || 'dialog open in pane'), 'warn');
             } else {
               showToast('Sent queued prompt immediately');
             }
           } catch (err) {
-            showToast('Error: ' + err.message);
+            showToast('Error: ' + err.message, 'error');
           }
         });
       });
 
       container.querySelectorAll('[data-queue-cancel]').forEach((btn) => {
         btn.addEventListener('click', async () => {
+          if (sessionEnded) return;
           const id = btn.getAttribute('data-queue-cancel');
           try {
             await apiPost('/queue/cancel', { id });
             showToast('Cancelled queued prompt');
           } catch (err) {
-            showToast('Error: ' + err.message);
+            showToast('Error: ' + err.message, 'error');
           }
         });
       });
@@ -1512,27 +2032,31 @@ export function renderMissionControlHtml(initialSnapshot: SessionSnapshot): stri
       }
 
       const radarContainer = el('radar-container');
-      let radarHtml = '';
-      for (const c of conflicts) {
-        radarHtml +=
-          '<div class="radar-item conflict">' +
-            '<div class="radar-row-top"><span class="tok-path">' + esc(c) + '</span><span class="pill conflict">CLAIM CONFLICT</span></div>' +
-            '<div class="mono" style="font-size:11px;color:var(--ink-secondary);">Claimed by both slots — resolve scope before editing</div>' +
-          '</div>';
+      const radarSig = JSON.stringify([conflicts, dirty, actorName('claude'), actorName('gemini')]);
+      if (radarSig !== lastRadarSig) {
+        lastRadarSig = radarSig;
+        let radarHtml = '';
+        for (const c of conflicts) {
+          radarHtml +=
+            '<div class="radar-item conflict">' +
+              '<div class="radar-row-top"><span class="tok-path">' + esc(c) + '</span><span class="pill conflict">CLAIM CONFLICT</span></div>' +
+              '<div class="mono" style="font-size:11px;color:var(--ink-secondary);">Claimed by both slots — resolve scope before editing</div>' +
+            '</div>';
+        }
+        for (const f of dirty) {
+          const ownerDisplay = f.claimedBy && f.claimedBy[0] ? actorName(f.claimedBy[0]) : '';
+          const tag = f.state === 'conflict'
+            ? '<span class="pill conflict">BOTH CLAIMED</span>'
+            : f.state === 'claimed'
+              ? '<span class="pill live">OWNER: ' + esc(ownerDisplay) + '</span>'
+              : '<span class="pill warn">UNCLAIMED</span>';
+          radarHtml +=
+            '<div class="radar-item' + (f.state === 'conflict' ? ' conflict' : '') + '">' +
+              '<div class="radar-row-top"><span>[' + esc(f.gitCode.trim() || 'M') + '] <span class="tok-path">' + esc(f.path) + '</span></span>' + tag + '</div>' +
+            '</div>';
+        }
+        radarContainer.innerHTML = radarHtml || '<div class="empty-state">Zero claim collisions · working tree clean</div>';
       }
-      for (const f of dirty) {
-        const ownerDisplay = f.claimedBy && f.claimedBy[0] ? actorName(f.claimedBy[0]) : '';
-        const tag = f.state === 'conflict'
-          ? '<span class="pill conflict">BOTH CLAIMED</span>'
-          : f.state === 'claimed'
-            ? '<span class="pill live">OWNER: ' + esc(ownerDisplay) + '</span>'
-            : '<span class="pill warn">UNCLAIMED</span>';
-        radarHtml +=
-          '<div class="radar-item' + (f.state === 'conflict' ? ' conflict' : '') + '">' +
-            '<div class="radar-row-top"><span>[' + esc(f.gitCode.trim() || 'M') + '] <span class="tok-path">' + esc(f.path) + '</span></span>' + tag + '</div>' +
-          '</div>';
-      }
-      radarContainer.innerHTML = radarHtml || '<div class="empty-state">Zero claim collisions · working tree clean</div>';
 
       // Blackboard
       const board = snapshot.board || [];
@@ -1659,6 +2183,7 @@ export function renderMissionControlHtml(initialSnapshot: SessionSnapshot): stri
     }
 
     function syncComposerOverlay() {
+      if (sessionEnded) return;
       const input = el('prompt-input');
       const backdrop = el('composer-highlight');
       const palette = el('cmd-palette');
@@ -1774,14 +2299,30 @@ export function renderMissionControlHtml(initialSnapshot: SessionSnapshot): stri
 
     document.querySelectorAll('.target-btn').forEach((btn) => {
       btn.addEventListener('click', () => {
+        if (sessionEnded) return;
         selectTargetButton(btn.getAttribute('data-target') || 'both');
       });
     });
 
+    el('btn-end-session').addEventListener('click', () => {
+      void requestSessionEnd({ fromButton: true });
+    });
+
+    el('btn-help-close').addEventListener('click', () => {
+      const dialog = el('help-dialog');
+      if (dialog && dialog.open) dialog.close();
+    });
+
+    el('help-dialog').addEventListener('click', (ev) => {
+      const dialog = el('help-dialog');
+      if (ev.target === dialog && dialog.open) dialog.close();
+    });
+
     document.querySelectorAll('[data-playbook]').forEach((btn) => {
       btn.addEventListener('click', async () => {
+        if (sessionEnded) return;
         const pb = btn.getAttribute('data-playbook');
-        if (pb === 'baton' && !confirmBatonAction()) {
+        if (pb === 'baton' && !(await confirmBatonAction())) {
           return;
         }
         const input = el('prompt-input');
@@ -1792,12 +2333,13 @@ export function renderMissionControlHtml(initialSnapshot: SessionSnapshot): stri
           syncComposerOverlay();
           showToast(out.summary || ('Triggered /' + pb));
         } catch (err) {
-          showToast('Error: ' + err.message);
+          showToast('Error: ' + err.message, 'error');
         }
       });
     });
 
     el('btn-toggle-relay').addEventListener('click', async () => {
+      if (sessionEnded) return;
       try {
         const nextEnabled = !snapshot.relay.enabled;
         const shouldReset = nextEnabled && snapshot.relay.hopCount >= snapshot.relay.maxHops;
@@ -1806,62 +2348,77 @@ export function renderMissionControlHtml(initialSnapshot: SessionSnapshot): stri
           ...(shouldReset ? { resetHops: true } : {}),
         });
       } catch (err) {
-        showToast('Error: ' + err.message);
+        showToast('Error: ' + err.message, 'error');
       }
     });
 
     el('btn-reset-hops').addEventListener('click', async () => {
+      if (sessionEnded) return;
       try {
         await apiPost('/relay/config', { resetHops: true });
         showToast('Hop counter reset to 0');
       } catch (err) {
-        showToast('Error: ' + err.message);
+        showToast('Error: ' + err.message, 'error');
       }
     });
 
     el('btn-quota-shield').addEventListener('click', async () => {
+      if (sessionEnded) return;
       try {
         const next = !snapshot.relay.conserveClaude;
         await apiPost('/relay/config', { conserveClaude: next });
         showToast(next ? 'Quota Shield enabled for Claude' : 'Quota Shield disabled');
       } catch (err) {
-        showToast('Error: ' + err.message);
+        showToast('Error: ' + err.message, 'error');
       }
     });
 
     el('btn-refresh-radar').addEventListener('click', async () => {
-      const res = await fetch('/snapshot?radar=1', { credentials: 'same-origin' });
-      if (res.status === 401) {
-        setSignedOutState(true);
-        return;
-      }
-      if (res.ok) {
-        snapshot = await res.json();
-        render();
-        showToast('Git Collision Radar refreshed');
+      if (sessionEnded) return;
+      try {
+        const res = await fetch('/snapshot?radar=1', { credentials: 'same-origin' });
+        if (res.status === 401) {
+          setSignedOutState(true);
+          return;
+        }
+        if (res.ok) {
+          snapshot = await res.json();
+          render();
+          showToast('Git Collision Radar refreshed');
+        } else {
+          showToast('Error: Radar refresh failed (HTTP ' + res.status + ')', 'error');
+        }
+      } catch (err) {
+        showToast('Error: ' + (err && err.message ? err.message : 'Unable to reach broker'), 'error');
       }
     });
 
     el('auth-unlock-form').addEventListener('submit', (e) => {
       e.preventDefault();
       const raw = el('auth-ticket-input').value.trim();
+      const errEl = el('auth-unlock-error');
+      errEl.hidden = true;
+      errEl.textContent = '';
       if (!raw) return;
+
+      let ticket = '';
       try {
-        if (raw.startsWith('http://') || raw.startsWith('https://')) {
-          const parsed = new URL(raw);
-          const ticket = parsed.searchParams.get('ticket');
-          if (ticket) {
-            window.location.href = '/login?ticket=' + encodeURIComponent(ticket);
-            return;
-          }
-        } else if (raw.startsWith('/login')) {
-          window.location.href = raw;
-          return;
+        if (/^https?:\\/\\//i.test(raw) || raw.startsWith('/')) {
+          const parsed = new URL(raw, window.location.origin);
+          ticket = (parsed.searchParams.get('ticket') || '').trim();
+        } else if (!/\\s/.test(raw) && !raw.includes('/')) {
+          ticket = raw;
         }
-        window.location.href = '/login?ticket=' + encodeURIComponent(raw);
       } catch {
-        window.location.href = '/login?ticket=' + encodeURIComponent(raw);
+        ticket = '';
       }
+
+      if (!ticket) {
+        errEl.textContent = 'Paste the full /login?ticket=... link or single-use ticket token from "dev-squad web".';
+        errEl.hidden = false;
+        return;
+      }
+      window.location.href = '/login?ticket=' + encodeURIComponent(ticket);
     });
 
     async function handleWebSlashCommand(raw) {
@@ -1871,12 +2428,21 @@ export function renderMissionControlHtml(initialSnapshot: SessionSnapshot): stri
 
       if (cmd === 'split' || cmd === 'duel' || cmd === 'debate' || cmd === 'review' || cmd === 'baton' || cmd === 'handoff') {
         const pb = cmd === 'debate' ? 'duel' : cmd === 'handoff' ? 'baton' : cmd;
-        if (pb === 'baton' && !confirmBatonAction()) {
+        if (pb === 'baton' && !(await confirmBatonAction())) {
           return false;
         }
         const out = await apiPost('/playbook', { playbook: pb, arg });
         showToast(out.summary || ('Triggered /' + pb));
         return true;
+      }
+
+      if (cmd === 'exit' || cmd === 'quit' || cmd === 'q') {
+        const lowerArg = arg.toLowerCase();
+        if (lowerArg !== '' && lowerArg !== 'now') {
+          showToast('Usage: /exit [now]', 'warn');
+          return false;
+        }
+        return requestSessionEnd({ forceConfirm: lowerArg === 'now', fromButton: false });
       }
 
       if (cmd === 'pause') {
@@ -2009,15 +2575,21 @@ export function renderMissionControlHtml(initialSnapshot: SessionSnapshot): stri
       }
 
       if (cmd === 'radar') {
-        const res = await fetch('/snapshot?radar=1', { credentials: 'same-origin' });
-        if (res.status === 401) {
-          setSignedOutState(true);
-          return false;
-        }
-        if (res.ok) {
-          snapshot = await res.json();
-          render();
-          showToast('Git Collision Radar refreshed');
+        try {
+          const res = await fetch('/snapshot?radar=1', { credentials: 'same-origin' });
+          if (res.status === 401) {
+            setSignedOutState(true);
+            return false;
+          }
+          if (res.ok) {
+            snapshot = await res.json();
+            render();
+            showToast('Git Collision Radar refreshed');
+          } else {
+            showToast('Error: Radar refresh failed (HTTP ' + res.status + ')', 'error');
+          }
+        } catch (err) {
+          showToast('Error: ' + (err && err.message ? err.message : 'Unable to reach broker'), 'error');
         }
         return true;
       }
@@ -2030,21 +2602,27 @@ export function renderMissionControlHtml(initialSnapshot: SessionSnapshot): stri
       }
 
       if (cmd === 'help' || cmd === '?') {
-        showToast('Commands: /split /duel /review /baton /conserve /pause /resume /hops <n> /idle /queue /board Title::Detail /radar');
+        openHelpDialog();
+        return true;
+      }
+
+      if (cmd === 'detach') {
+        showToast('/detach is terminal-only (run in the tmux Cockpit pane; use "dev-squad attach" later to return).', 'warn');
         return true;
       }
 
       const spec = findCommandSpec(cmd);
       if (spec && !(spec.surfaces || []).includes('web')) {
-        showToast('/' + cmd + ' is terminal-only (run in the tmux Cockpit pane or "dev-squad stop").');
+        showToast('/' + cmd + ' is terminal-only (run in the tmux Cockpit pane).', 'warn');
         return true;
       }
 
-      showToast('Unknown command "/' + cmd + '". Type /help for supported commands.');
+      showToast('Unknown command "/' + cmd + '". Type /help for supported commands.', 'warn');
       return false;
     }
 
     async function submitComposer() {
+      if (sessionEnded) return;
       const input = el('prompt-input');
       const raw = input.value.trim();
       if (!raw) return;
@@ -2094,7 +2672,7 @@ export function renderMissionControlHtml(initialSnapshot: SessionSnapshot): stri
           showToast('Dispatched to @' + parsed.target);
         }
       } catch (err) {
-        showToast('Error: ' + err.message);
+        showToast('Error: ' + err.message, 'error');
       }
     }
 
@@ -2183,28 +2761,40 @@ export function renderMissionControlHtml(initialSnapshot: SessionSnapshot): stri
 
     let es = null;
     function connectEvents() {
+      if (sessionEnded) return;
       es = new EventSource('/events');
       es.addEventListener('snapshot', (ev) => {
+        if (sessionEnded) return;
         try {
           snapshot = JSON.parse(ev.data);
           setSignedOutState(false);
           render();
         } catch {}
       });
+      es.addEventListener('ended', () => {
+        enterSessionEndedState();
+      });
       es.onerror = async () => {
+        if (sessionEnded) return;
         try {
           const probe = await fetch('/snapshot', { credentials: 'same-origin' });
+          if (sessionEnded) return;
           if (probe.status === 401) {
-            if (es) es.close();
+            if (es) {
+              es.close();
+              es = null;
+            }
             setSignedOutState(true);
             return;
           }
         } catch {}
+        if (sessionEnded) return;
         const badge = el('sse-status');
         badge.className = 'pill warn';
         badge.textContent = 'RECONNECTING...';
       };
       es.onopen = () => {
+        if (sessionEnded) return;
         setSignedOutState(false);
         const badge = el('sse-status');
         badge.className = 'pill live';

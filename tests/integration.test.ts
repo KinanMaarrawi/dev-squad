@@ -46,7 +46,9 @@ describe('dev-squad E2E integration: isolated tmux -L 3-pane workspace, Web Flig
   let origFastSim: string | undefined;
 
   before(() => {
-    tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsq-e2e-'));
+    // Prefer /tmp over macOS's long /var/folders/.../T so Unix & tmux sockets stay << 104 bytes.
+    const tmpBase = fs.existsSync('/tmp') ? '/tmp' : os.tmpdir();
+    tmpRoot = fs.mkdtempSync(path.join(tmpBase, 'dsq-e2e-'));
     targetRepo = path.join(tmpRoot, 'sample-repo');
     fs.mkdirSync(targetRepo, { recursive: true });
     execFileSync('git', ['init', '-b', 'main'], { cwd: targetRepo, stdio: 'ignore' });
@@ -161,6 +163,16 @@ describe('dev-squad E2E integration: isolated tmux -L 3-pane workspace, Web Flig
         headers: { Cookie: sessionCookie },
       });
       assert.equal(webRes.status, 200);
+      assert.equal(
+        webRes.headers.get('x-content-type-options'),
+        'nosniff',
+        'Expected X-Content-Type-Options: nosniff on Flight Deck HTML',
+      );
+      assert.equal(
+        webRes.headers.get('referrer-policy'),
+        'no-referrer',
+        'Expected Referrer-Policy: no-referrer on Flight Deck HTML',
+      );
       const html = await webRes.text();
       assert.ok(html.includes('DEV-SQUAD // FLIGHT DECK'));
       assert.ok(html.includes('Git Territory &amp; Collision Radar'));
@@ -459,6 +471,7 @@ describe('dev-squad E2E integration: isolated tmux -L 3-pane workspace, Web Flig
     assert.equal(await runCli(['--web-port', '99999']), 1);
     assert.equal(await runCli(['--web-port', '4545', '--no-web']), 1);
     assert.equal(await runCli(['--hops', '0']), 1);
+    assert.equal(await runCli(['--lineup', 'nonexistent-cli']), 1);
 
     // Occupy a localhost port and verify launchSquadSession fails loudly on EADDRINUSE & cleans up tmux
     const blocker = net.createServer();
@@ -546,6 +559,265 @@ describe('dev-squad E2E integration: isolated tmux -L 3-pane workspace, Web Flig
       false,
       'Expected `dev-squad stop` to terminate surviving tmux session using recorded session.json/panes.json',
     );
+  });
+
+  it('ends a live session safely from Web Flight Deck (401, cross-origin 403, blockers guard, SSE ended, tmux & socket teardown) and via `dev-squad exit`', async () => {
+    const exitRepo = path.join(tmpRoot, 'exit-repo');
+    fs.mkdirSync(exitRepo, { recursive: true });
+    execFileSync('git', ['init', '-b', 'main'], { cwd: exitRepo, stdio: 'ignore' });
+    fs.writeFileSync(path.join(exitRepo, 'app.ts'), 'export const ok = true;\n');
+    execFileSync('git', ['add', 'app.ts'], { cwd: exitRepo, stdio: 'ignore' });
+    execFileSync(
+      'git',
+      ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-m', 'init'],
+      { cwd: exitRepo, stdio: 'ignore' },
+    );
+
+    const launched = await launchSquadSession({
+      workspaceRoot: exitRepo,
+      lineup: 'demo',
+      maxHops: 4,
+      conserveClaude: false,
+      enableWeb: true,
+      attach: false,
+      tmuxSocketName,
+    });
+
+    const tmux = new TmuxController(launched.tmuxSessionName, tmuxSocketName);
+    assert.equal(tmux.hasSession(), true);
+    assert.ok(launched.webUrl?.startsWith('http://127.0.0.1:'));
+
+    const sseAbort = new AbortController();
+    try {
+      // Wait for simulated agents to reach idle
+      let snap = await brokerRequest<SessionSnapshot>(launched.socketPath, 'GET', '/snapshot');
+      for (let i = 0; i < 40; i++) {
+        if (snap.agents.claude.status === 'idle' && snap.agents.gemini.status === 'idle') break;
+        await sleep(100);
+        snap = await brokerRequest<SessionSnapshot>(launched.socketPath, 'GET', '/snapshot');
+      }
+      assert.equal(snap.agents.claude.status, 'idle');
+      assert.equal(snap.agents.gemini.status, 'idle');
+
+      // 1. Signed-out POST /session/end must return 401 and leave session alive
+      const unauthEnd = await fetch(`${launched.webUrl}/session/end`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ confirm: true }),
+      });
+      assert.equal(unauthEnd.status, 401);
+      assert.equal(tmux.hasSession(), true);
+
+      // Sign in via single-use ticket minted over Unix socket
+      const loginInfo = await brokerRequest<{ url: string }>(
+        launched.socketPath,
+        'GET',
+        '/web/login-url',
+      );
+      const loginRes = await fetch(loginInfo.url);
+      assert.equal(loginRes.status, 200);
+      const rawCookie =
+        loginRes.headers.getSetCookie?.()[0] ??
+        loginRes.headers.get('set-cookie') ??
+        '';
+      const sessionCookie = rawCookie.split(';')[0] ?? '';
+      assert.ok(sessionCookie.startsWith('dev_squad_'));
+
+      // 2. Cross-origin POST /session/end must return 403 and leave session alive
+      const badOriginEnd = await fetch(`${launched.webUrl}/session/end`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: sessionCookie,
+          Origin: 'https://evil.example',
+        },
+        body: JSON.stringify({ confirm: true }),
+      });
+      assert.equal(badOriginEnd.status, 403);
+      assert.equal(tmux.hasSession(), true);
+
+      // 3. Non-JSON Content-Type must return 415
+      const badTypeEnd = await fetch(`${launched.webUrl}/session/end`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'text/plain',
+          Cookie: sessionCookie,
+        },
+        body: JSON.stringify({ confirm: true }),
+      });
+      assert.equal(badTypeEnd.status, 415);
+      assert.equal(tmux.hasSession(), true);
+
+      // 4. Active work + queued prompt blocks unconfirmed exit (ending: false)
+      await brokerRequest(launched.socketPath, 'POST', '/agents/status', {
+        agent: 'claude',
+        status: 'busy',
+      });
+      const queuedRes = await fetch(`${launched.webUrl}/messages/user`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: sessionCookie,
+        },
+        body: JSON.stringify({
+          target: 'claude',
+          text: 'Queued work before exit check',
+          dispatchWake: true,
+        }),
+      });
+      assert.equal(queuedRes.status, 200);
+
+      const blockedEndRes = await fetch(`${launched.webUrl}/session/end`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: sessionCookie,
+        },
+        body: JSON.stringify({ confirm: false }),
+      });
+      assert.equal(blockedEndRes.status, 200);
+      const blockedBody = (await blockedEndRes.json()) as {
+        ending: boolean;
+        blockers: string[];
+      };
+      assert.equal(blockedBody.ending, false);
+      assert.ok(
+        blockedBody.blockers.some((b) => b.includes('is working')),
+        `Expected working blocker, got: ${JSON.stringify(blockedBody.blockers)}`,
+      );
+      assert.ok(
+        blockedBody.blockers.some((b) => b.includes('1 prompt is queued')),
+        `Expected queued-prompt blocker, got: ${JSON.stringify(blockedBody.blockers)}`,
+      );
+      assert.equal(tmux.hasSession(), true, 'Session must remain running when blockers prevent unconfirmed exit');
+      assert.equal(fs.existsSync(launched.socketPath), true);
+
+      // Cockpit /exit guard & /detach check against live broker state
+      let quitCalled = false;
+      let detachCalled = false;
+      const cockpitExitBlocked = await handleCockpitInput('/exit', {
+        socketPath: launched.socketPath,
+        currentTarget: 'both',
+        setTarget: () => {},
+        dispatchPrompt: async () => {},
+        requestQuit: () => {
+          quitCalled = true;
+        },
+        detach: () => {
+          detachCalled = true;
+          return true;
+        },
+      });
+      assert.equal(quitCalled, false);
+      assert.ok(cockpitExitBlocked.flash.includes('/exit now'));
+      assert.ok(cockpitExitBlocked.flash.includes('/detach'));
+
+      const cockpitDetach = await handleCockpitInput('/detach', {
+        socketPath: launched.socketPath,
+        currentTarget: 'both',
+        setTarget: () => {},
+        dispatchPrompt: async () => {},
+        requestQuit: () => {
+          quitCalled = true;
+        },
+        detach: () => {
+          detachCalled = true;
+          return true;
+        },
+      });
+      assert.equal(detachCalled, true);
+      assert.equal(quitCalled, false);
+      assert.ok(cockpitDetach.flash.includes('dev-squad attach'));
+
+      // 5. Subscribe to SSE /events, confirm exit, verify `event: ended` + tmux gone + socket removed
+      const sseRes = await fetch(`${launched.webUrl}/events`, {
+        headers: { Cookie: sessionCookie },
+        signal: sseAbort.signal,
+      });
+      assert.equal(sseRes.status, 200);
+      const reader = sseRes.body!.getReader();
+      const decoder = new TextDecoder();
+      let sseBuffer = '';
+
+      // Read until initial snapshot arrives so we are actively subscribed before ending
+      while (!sseBuffer.includes('event: snapshot')) {
+        const chunk = await reader.read();
+        if (chunk.done) break;
+        sseBuffer += decoder.decode(chunk.value, { stream: true });
+      }
+      assert.ok(sseBuffer.includes('event: snapshot'));
+
+      const confirmEndRes = await fetch(`${launched.webUrl}/session/end`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: sessionCookie,
+        },
+        body: JSON.stringify({ confirm: true }),
+      });
+      assert.equal(confirmEndRes.status, 200);
+      const confirmBody = (await confirmEndRes.json()) as {
+        ending: boolean;
+        blockers: string[];
+      };
+      assert.equal(confirmBody.ending, true);
+
+      // Drain SSE stream to verify `event: ended` frame was flushed before teardown
+      const sseDeadline = Date.now() + 3000;
+      while (!sseBuffer.includes('event: ended') && Date.now() < sseDeadline) {
+        const chunk = await Promise.race([
+          reader.read(),
+          sleep(250).then(() => null),
+        ]);
+        if (!chunk) continue;
+        if (chunk.done) break;
+        sseBuffer += decoder.decode(chunk.value, { stream: true });
+      }
+      assert.ok(
+        sseBuffer.includes('event: ended'),
+        `Expected SSE stream to emit "event: ended", got tail: ${sseBuffer.slice(-200)}`,
+      );
+
+      // Wait for tmux session and Unix socket to be torn down cleanly
+      let tornDown = false;
+      for (let i = 0; i < 40; i++) {
+        if (!tmux.hasSession() && !fs.existsSync(launched.socketPath)) {
+          tornDown = true;
+          break;
+        }
+        await sleep(100);
+      }
+      assert.equal(tmux.hasSession(), false, 'Expected tmux session to be gone after confirmed web exit');
+      assert.equal(fs.existsSync(launched.socketPath), false, 'Expected broker Unix socket to be removed after confirmed web exit');
+      assert.equal(tornDown, true);
+    } finally {
+      sseAbort.abort();
+      if (tmux.hasSession()) tmux.killSession();
+    }
+
+    // 6. Verify `dev-squad exit` CLI alias cleanly stops an active session
+    const cliLaunched = await launchSquadSession({
+      workspaceRoot: exitRepo,
+      lineup: 'demo',
+      maxHops: 4,
+      conserveClaude: false,
+      enableWeb: false,
+      attach: false,
+      tmuxSocketName,
+    });
+    const cliTmux = new TmuxController(cliLaunched.tmuxSessionName, tmuxSocketName);
+    assert.equal(cliTmux.hasSession(), true);
+
+    const prevCwd = process.cwd();
+    try {
+      process.chdir(exitRepo);
+      const exitCode = await runCli(['exit']);
+      assert.equal(exitCode, 0);
+    } finally {
+      process.chdir(prevCwd);
+    }
+    assert.equal(cliTmux.hasSession(), false, 'Expected `dev-squad exit` to stop the active session');
+    assert.equal(fs.existsSync(cliLaunched.socketPath), false);
   });
 
   it('sanitizes control characters, preserves emoji surrogate pairs, keeps Blackboard visible in compact panes, and escapes Web <title>', () => {
@@ -665,6 +937,11 @@ describe('dev-squad E2E integration: isolated tmux -L 3-pane workspace, Web Flig
       'Expected Web <title> to HTML-escape sessionId',
     );
     assert.ok(webHtml.includes('&lt;/title&gt;&lt;script&gt;'));
+    assert.ok(webHtml.includes('<meta name="referrer" content="no-referrer" />'));
+    assert.ok(webHtml.includes('id="btn-end-session"'));
+    assert.ok(webHtml.includes('<dialog id="confirm-dialog"'));
+    assert.ok(webHtml.includes('id="ended-banner"'));
+    assert.ok(webHtml.includes("addEventListener('ended'"));
     assert.ok(webHtml.includes('looksLikePathClient'));
     const scriptMatch = webHtml.match(/<script>([\s\S]*?)<\/script>/);
     assert.ok(scriptMatch?.[1], 'Expected inline <script> block in Web Flight Deck');
@@ -755,6 +1032,29 @@ describe('dev-squad E2E integration: isolated tmux -L 3-pane workspace, Web Flig
     // \x1b\x7f (Alt+Backspace) deletes 'alpha '
     applyRawKeystrokeChunk(ed, '\x1b\x7f', { onSubmit: () => {}, onQuit: () => {} });
     assert.equal(ed.inputBuffer, '/split ');
+
+    // Shift+Enter (\x1b[13;2u) and Ctrl+J (\x0a) insert explicit line breaks without submitting
+    const multiSubmitted: string[] = [];
+    const multiEd = createInitialEditorState(false);
+    applyRawKeystrokeChunk(multiEd, 'Line one\x1b[13;2uLine two\nLine three', {
+      onSubmit: (s) => multiSubmitted.push(s),
+      onQuit: () => {},
+    });
+    assert.equal(multiSubmitted.length, 0, 'Modified Enter / Ctrl+J must not submit');
+    assert.equal(multiEd.inputBuffer, 'Line one\nLine two\nLine three');
+    const multiFrame = renderCockpitFrame({
+      snapshot: snap,
+      target: 'both',
+      inputBuffer: multiEd.inputBuffer,
+      cursorIndex: multiEd.cursorIndex,
+      scrollOffset: 0,
+      cols: 80,
+      rows: 16,
+    });
+    const multiPlain = stripAnsi(multiFrame.ansi);
+    assert.ok(multiPlain.includes('Line one'));
+    assert.ok(multiPlain.includes('Line two'));
+    assert.ok(multiPlain.includes('Line three'));
 
     // Verify Reader scroll clamping & wrapped multi-word inline backtick code never leaves orphaned backticks
     ed.reader = {

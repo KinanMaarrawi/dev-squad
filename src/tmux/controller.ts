@@ -135,9 +135,11 @@ export class TmuxController {
       'status-left',
       ' #[fg=#4fd1c5,bold]DEV-SQUAD#[default] #[fg=#6d7888]│#[default] ',
     );
+    // The tmux default of 40 columns cuts the hint off before "/exit".
+    this.safeSetOption('status-right-length', '60');
     this.safeSetOption(
       'status-right',
-      ' #[fg=#6d7888]Click any pane · Drag borders · /quit to exit#[default] ',
+      ' #[fg=#6d7888]Click any pane · Drag borders · /exit to end#[default] ',
     );
     this.safeSetWindowOption('pane-border-status', 'top');
     this.safeSetWindowOption(
@@ -207,11 +209,51 @@ export class TmuxController {
       ? [...this.socketArgs(), 'switch-client', '-t', this.sessionName]
       : [...this.socketArgs(), 'attach-session', '-t', this.sessionName];
 
+    // Ending the session should return the user to their own tmux session, not drop them out of it.
+    if (isInsideTmux) this.safeSetOption('detach-on-destroy', 'off');
+
     const res = spawnSync('tmux', cmdArgs, {
       stdio: 'inherit',
       env: buildTmuxEnv(this.tmuxSocketName),
     });
+    if (!isInsideTmux && res.status === 0) {
+      console.log(
+        this.hasSession()
+          ? '◆ Session still running. `dev-squad attach` returns to it; `dev-squad exit` ends it.'
+          : '◆ Session ended.',
+      );
+    }
     return res.status ?? 0;
+  }
+
+  /** Disconnects every terminal; one that came from another tmux session goes back to it. */
+  detachClients(): boolean {
+    try {
+      const clients = this.exec([
+        'list-clients',
+        '-t',
+        this.sessionName,
+        '-F',
+        '#{client_name}\t#{client_last_session}',
+      ])
+        .split('\n')
+        .filter(Boolean);
+      for (const line of clients) {
+        const [name = '', previous] = line.split('\t');
+        if (previous) {
+          try {
+            this.exec(['switch-client', '-c', name, '-t', `=${previous}`]);
+            continue;
+          } catch {
+            // that session is gone: detach instead
+          }
+        }
+        this.exec(['detach-client', '-t', name]);
+      }
+      return clients.length > 0;
+    } catch {
+      return false;
+    }
   }
 
   killSession(): void {

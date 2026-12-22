@@ -224,7 +224,7 @@ export function wrapHighlightedText(
     for (const ch of tok.text) {
       cps.push(ch);
       styles.push(style);
-      widths.push(codePointWidth(ch.codePointAt(0)!));
+      widths.push(ch === '\n' ? 0 : codePointWidth(ch.codePointAt(0)!));
     }
   }
 
@@ -239,11 +239,11 @@ export function wrapHighlightedText(
   const spans: Array<{ start: number; end: number; cols: number; isSpace: boolean }> = [];
   let k = 0;
   while (k < cps.length) {
-    const isSpace = cps[k] === ' ';
+    const isSpace = cps[k] === ' ' || cps[k] === '\n';
     let end = k + 1;
     let spanCols = widths[k]!;
     if (!isSpace) {
-      while (end < cps.length && cps[end] !== ' ') {
+      while (end < cps.length && cps[end] !== ' ' && cps[end] !== '\n') {
         spanCols += widths[end]!;
         end++;
       }
@@ -267,6 +267,12 @@ export function wrapHighlightedText(
   };
 
   for (const span of spans) {
+    if (cps[span.start] === '\n') {
+      // The break belongs to the line it ends, so the cursor can sit before or after it.
+      lineEnd = span.end;
+      flushLine(span.end);
+      continue;
+    }
     if (lineCols + span.cols <= currentLimit) {
       lineEnd = span.end;
       lineCols += span.cols;
@@ -292,7 +298,7 @@ export function wrapHighlightedText(
     }
   }
 
-  if (lineEnd > lineStart || rawRanges.length === 0) {
+  if (lineEnd > lineStart || rawRanges.length === 0 || cps.at(-1) === '\n') {
     rawRanges.push({ start: lineStart, end: lineEnd, cols: lineCols });
   }
 
@@ -308,7 +314,7 @@ export function wrapHighlightedText(
         runText += cps[runEnd]!;
         runEnd++;
       }
-      ansi += `${rowBg}${st}${runText}${ANSI.reset}${rowBg}`;
+      ansi += `${rowBg}${st}${runText.replace('\n', '')}${ANSI.reset}${rowBg}`;
       idx = runEnd;
     }
     return {
@@ -971,7 +977,7 @@ function renderReaderModal(
 function buildLiveCommandHint(safeInput: string): string | null {
   const trimmed = safeInput.trimStart();
   if (!trimmed.startsWith('/')) return null;
-  const firstSpace = trimmed.indexOf(' ');
+  const firstSpace = trimmed.search(/\s/);
   const cmdWord = firstSpace === -1 ? trimmed.slice(1) : trimmed.slice(1, firstSpace);
   const exact = findCommand(cmdWord);
   if (exact) {
@@ -1111,7 +1117,7 @@ export function renderCockpitFrame(state: CockpitRenderState): RenderedFrame {
   const contPrefix = `${' '.repeat(Math.max(1, prefixCols - 2))}${ANSI.muted}↳${ANSI.reset} `;
   const availInputCols = Math.max(10, cols - prefixCols - 1);
 
-  const safeInput = sanitizeInlineText(state.inputBuffer);
+  const safeInput = sanitizeMultilineText(state.inputBuffer);
   const wrappedPrompt = wrapHighlightedText(
     safeInput,
     availInputCols,
@@ -1223,7 +1229,7 @@ export function renderCockpitFrame(state: CockpitRenderState): RenderedFrame {
     `${ANSI.bold}${ANSI.mint}/board${ANSI.reset}  ` +
     `${ANSI.bold}${ANSI.mint}/idle${ANSI.reset}  ` +
     `${ANSI.bold}${ANSI.mint}/web${ANSI.reset}  ` +
-    `${ANSI.bold}${ANSI.mint}/quit${ANSI.reset}`;
+    `${ANSI.bold}${ANSI.mint}/exit${ANSI.reset}`;
 
   const flashLine = liveCmdHint
     ? liveCmdHint

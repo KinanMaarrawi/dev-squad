@@ -428,8 +428,17 @@ try {
   const webShotPath = path.join(assetsDir, 'web-flight-deck.png');
   execFileSync(
     'firefox',
-    ['--headless', '--window-size=1440,940', '--screenshot', webShotPath, `file://${webHtmlPath}`],
-    { env: { ...process.env, HOME: ffHome1 }, stdio: 'ignore', timeout: 25_000 },
+    ['--headless', '--no-remote', '--window-size=1440,940', '--screenshot', webShotPath, `file://${webHtmlPath}`],
+    {
+      env: {
+        ...process.env,
+        HOME: ffHome1,
+        XDG_CONFIG_HOME: path.join(ffHome1, '.config'),
+        XDG_CACHE_HOME: path.join(ffHome1, '.cache'),
+      },
+      stdio: 'ignore',
+      timeout: 25_000,
+    },
   );
 
   // 2. Capture 3-pane tmux workspace screenshot (real Cockpit ANSI renderer + Claude Code & AGY panes)
@@ -524,7 +533,7 @@ try {
     </div>
     <div class="tmux-statusbar">
       <div><strong style="color:#4fd1c5">DEV-SQUAD</strong> <span style="color:#6d7888">│</span> [${escHtml(snapshot.tmuxSessionName)}] 0:claude*</div>
-      <div style="color:#6d7888">Click any pane · Drag borders · /quit to exit</div>
+      <div style="color:#6d7888">Click any pane · Drag borders · /exit to end</div>
     </div>
     <div class="top-grid">
       <div class="pane left">
@@ -554,8 +563,17 @@ try {
 
   execFileSync(
     'firefox',
-    ['--headless', '--window-size=1500,980', '--screenshot', rawTmuxPng, `file://${termHtmlPath}`],
-    { env: { ...process.env, HOME: ffHome2 }, stdio: 'ignore', timeout: 25_000 },
+    ['--headless', '--no-remote', '--window-size=1500,980', '--screenshot', rawTmuxPng, `file://${termHtmlPath}`],
+    {
+      env: {
+        ...process.env,
+        HOME: ffHome2,
+        XDG_CONFIG_HOME: path.join(ffHome2, '.config'),
+        XDG_CACHE_HOME: path.join(ffHome2, '.cache'),
+      },
+      stdio: 'ignore',
+      timeout: 25_000,
+    },
   );
 
   execFileSync('magick', [

@@ -30,7 +30,8 @@ export const COMMANDS: CommandSpec[] = [
   { name: 'web', aliases: [], args: '', description: 'Open the web dashboard with a fresh sign-in link', surfaces: COCKPIT },
   { name: 'focus', aliases: [], args: '<claude|gemini>', description: 'Move to an agent pane', surfaces: COCKPIT },
   { name: 'help', aliases: ['?'], args: '', description: 'List commands', surfaces: BOTH },
-  { name: 'quit', aliases: ['exit', 'q'], args: '', description: 'End the session', surfaces: COCKPIT },
+  { name: 'detach', aliases: [], args: '', description: 'Leave the agents running; `dev-squad attach` returns', surfaces: COCKPIT },
+  { name: 'exit', aliases: ['quit', 'q'], args: '[now]', description: 'End the session; asks first if work is unfinished', surfaces: BOTH },
 ];
 
 export function findCommand(name: string): CommandSpec | undefined {

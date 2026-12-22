@@ -18,7 +18,7 @@ export type PeerMessageKind =
   | 'review_result'
   | 'status';
 
-export type SquadLineup = 'claude+agy' | 'twin-agy' | 'demo';
+export type SquadLineup = keyof typeof LINEUPS;
 export type AgentEngine = 'claude' | 'agy' | 'sim';
 
 export interface AgentProfile {
@@ -158,44 +158,9 @@ export type DispatchResult = WakeResult | void;
 
 export type WakeHandler = (req: WakeRequest) => Promise<WakeResult>;
 
-export function getLineupProfiles(lineup: SquadLineup = 'claude+agy'): Record<AgentId, AgentProfile> {
-  if (lineup === 'twin-agy') {
-    return {
-      claude: {
-        id: 'claude',
-        displayName: 'AGY-Core',
-        engine: 'agy',
-        roleTitle: 'Core, Architecture & Logic',
-        badge: 'ALPHA/AGY',
-      },
-      gemini: {
-        id: 'gemini',
-        displayName: 'AGY-Surface',
-        engine: 'agy',
-        roleTitle: 'Surface, Verification & Adversarial Review',
-        badge: 'OMEGA/AGY',
-      },
-    };
-  }
-  if (lineup === 'demo') {
-    return {
-      claude: {
-        id: 'claude',
-        displayName: 'Sim-Core',
-        engine: 'sim',
-        roleTitle: 'Simulated Core & Domain Architect',
-        badge: 'SIM/CORE',
-      },
-      gemini: {
-        id: 'gemini',
-        displayName: 'Sim-Surface',
-        engine: 'sim',
-        roleTitle: 'Simulated Surface, Tests & Challenger',
-        badge: 'SIM/SURF',
-      },
-    };
-  }
-  return {
+/** Who sits in each slot. `dev-squad --lineup <name>` accepts every key. */
+export const LINEUPS = {
+  'claude+agy': {
     claude: {
       id: 'claude',
       displayName: 'Claude',
@@ -210,7 +175,51 @@ export function getLineupProfiles(lineup: SquadLineup = 'claude+agy'): Record<Ag
       roleTitle: 'Surface, Tooling & Verification',
       badge: 'AGY',
     },
-  };
+  },
+  'twin-agy': {
+    claude: {
+      id: 'claude',
+      displayName: 'AGY-Core',
+      engine: 'agy',
+      roleTitle: 'Core, Architecture & Logic',
+      badge: 'ALPHA/AGY',
+    },
+    gemini: {
+      id: 'gemini',
+      displayName: 'AGY-Surface',
+      engine: 'agy',
+      roleTitle: 'Surface, Verification & Adversarial Review',
+      badge: 'OMEGA/AGY',
+    },
+  },
+  demo: {
+    claude: {
+      id: 'claude',
+      displayName: 'Sim-Core',
+      engine: 'sim',
+      roleTitle: 'Simulated Core & Domain Architect',
+      badge: 'SIM/CORE',
+    },
+    gemini: {
+      id: 'gemini',
+      displayName: 'Sim-Surface',
+      engine: 'sim',
+      roleTitle: 'Simulated Surface, Tests & Challenger',
+      badge: 'SIM/SURF',
+    },
+  },
+} satisfies Record<string, Record<AgentId, AgentProfile>>;
+
+export const DEFAULT_LINEUP: SquadLineup = 'claude+agy';
+
+export function parseLineup(raw: string | undefined): SquadLineup | undefined {
+  return raw !== undefined && Object.hasOwn(LINEUPS, raw) ? (raw as SquadLineup) : undefined;
+}
+
+export function getLineupProfiles(
+  lineup: SquadLineup = DEFAULT_LINEUP,
+): Record<AgentId, AgentProfile> {
+  return structuredClone(LINEUPS[lineup]);
 }
 
 export function normalizeClaimPattern(raw: string): string {

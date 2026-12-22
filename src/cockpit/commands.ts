@@ -2,6 +2,7 @@ import { brokerRequest } from '../broker/server.js';
 import { openLocalLauncher } from '../cli/doctor.js';
 import { COMMANDS } from '../shared/commands.js';
 import { executePlaybook } from '../shared/playbooks.js';
+import { findUnfinishedWork } from '../shared/session-end.js';
 import type {
   AgentId,
   DispatchResult,
@@ -19,6 +20,8 @@ export interface CommandContext {
   focusPane?: (target: AgentId | 'cockpit') => boolean;
   openBrowser?: (launcherPath: string) => boolean;
   requestQuit: () => Promise<void> | void;
+  /** Disconnects the terminal and leaves the session running. */
+  detach?: () => boolean;
 }
 
 export interface ReaderPayload {
@@ -67,9 +70,35 @@ export async function handleCockpitInput(
     const cmd = (spaceIdx === -1 ? trimmed.slice(1) : trimmed.slice(1, spaceIdx)).toLowerCase();
     const arg = spaceIdx === -1 ? '' : trimmed.slice(spaceIdx + 1).trim();
 
-    if (cmd === 'quit' || cmd === 'exit' || cmd === 'q') {
+    if (cmd === 'exit' || cmd === 'quit' || cmd === 'q') {
+      if (arg && arg.toLowerCase() !== 'now') {
+        return { flash: 'Usage: /exit, or /exit now to skip the unfinished-work check' };
+      }
+      // "/exit now" must work even when the broker does not answer.
+      if (!arg) {
+        const snap = await brokerRequest<SessionSnapshot>(ctx.socketPath, 'GET', '/snapshot').catch(
+          () => null,
+        );
+        if (!snap) {
+          return { flash: 'Could not check for unfinished work · /exit now ends the session anyway' };
+        }
+        const blockers = findUnfinishedWork(snap);
+        if (blockers.length > 0) {
+          return {
+            flash: `${blockers.join(', ')} · /exit now ends anyway · /detach keeps it running`,
+          };
+        }
+      }
       await ctx.requestQuit();
-      return { flash: 'Shutting down dev-squad session...', quitting: true };
+      return { flash: 'Ending the session...', quitting: true };
+    }
+
+    if (cmd === 'detach') {
+      return {
+        flash: ctx.detach?.()
+          ? 'Detached · run `dev-squad attach` to return'
+          : 'Could not detach this terminal',
+      };
     }
 
     if (cmd === 'help' || cmd === '?') {
@@ -79,7 +108,7 @@ export async function handleCockpitInput(
       });
       return {
         flash:
-          'Playbooks: /split <goal> | /duel <topic> | /review [ref] | /baton · Controls: /queue /msg [#] /board [#|Title::Detail] /idle /conserve /pause /resume /hops /web /focus /quit',
+          'Playbooks: /split <goal> | /duel <topic> | /review [ref] | /baton · Controls: /queue /msg [#] /board [#|Title::Detail] /idle /conserve /pause /resume /hops /web /focus /detach /exit',
         openReader: {
           title: 'Squad Cockpit Command Reference',
           subtitle: 'Tab autocompletes /commands · Ctrl+Backspace deletes words',
@@ -90,6 +119,8 @@ export async function handleCockpitInput(
             '### Inline Routing & Editor Shortcuts',
             '@both <prompt> / @claude <prompt> / @gemini <prompt> — Route prompt (omit prompt to switch active target)',
             'Tab — Complete /command prefix or cycle @both → @claude → @gemini',
+            'Ctrl+J / Alt+Enter / Shift+Enter — Line break (Shift+Enter needs terminal support: see `dev-squad doctor`)',
+            'Up / Down — Move between lines, then through history',
             'Ctrl+Backspace / Alt+Backspace / Ctrl+W — Delete previous word',
             'Ctrl+Delete / Alt+D — Delete next word',
             'Ctrl+Left / Ctrl+Right — Move cursor by word',

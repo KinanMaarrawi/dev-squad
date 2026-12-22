@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import http from 'node:http';
 import { getBrokerSocketPath } from '../shared/paths.js';
+import { findUnfinishedWork, type SessionEndResult } from '../shared/session-end.js';
 import {
   type AgentId,
   type AgentRunStatus,
@@ -47,6 +48,8 @@ export interface BrokerServerOptions {
   onProbeAgent?: (agent: AgentId) => Promise<PaneProbe>;
   probeIntervalMs?: number;
   onPlaybookTrigger?: PlaybookTriggerHandler;
+  /** Shuts down the whole session. Called after the reply to POST /session/end is sent. */
+  onEndSession?: () => Promise<void>;
   renderWebUi?: WebUiRenderer;
   enableWebPort?: number | boolean; // true or 0 => ephemeral localhost port; number => fixed localhost port
 }
@@ -291,6 +294,8 @@ export async function startBrokerServer(
           'Content-Type': 'text/html; charset=utf-8',
           'Cache-Control': 'no-store',
           'X-Frame-Options': 'DENY',
+          'X-Content-Type-Options': 'nosniff',
+          'Referrer-Policy': 'no-referrer',
         });
         res.end(html);
         return;
@@ -370,6 +375,27 @@ export async function startBrokerServer(
         });
         broadcastSnapshot();
         sendJson(res, 200, { ...result, peerStatus: store.getAgent(to).status });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/session/end') {
+        const { confirm } = await readJsonBody(req);
+        const { onEndSession } = options;
+        if (!onEndSession) {
+          sendJson(res, 501, { error: 'This session cannot be ended from here' });
+          return;
+        }
+        const blockers = findUnfinishedWork(getSnapshot());
+        const ending = confirm === true || blockers.length === 0;
+        if (ending) {
+          res.once('close', () => {
+            onEndSession().catch((err: unknown) => {
+              console.error('[dev-squad] Failed to end the session:', err);
+            });
+          });
+        }
+        const result: SessionEndResult = { ending, blockers };
+        sendJson(res, 200, result);
         return;
       }
 
@@ -721,13 +747,18 @@ export async function startBrokerServer(
       relayEngine.dispose();
       for (const client of sseClients) {
         try {
-          client.end();
+          client.end('event: ended\ndata: {}\n\n');
         } catch {
           // ignore
         }
       }
       sseClients.clear();
 
+      // One stalled connection must not keep the session alive.
+      setTimeout(() => {
+        webServer?.closeAllConnections();
+        unixServer.closeAllConnections();
+      }, 500).unref();
       if (webServer) {
         await new Promise<void>((resolve) => webServer!.close(() => resolve()));
       }

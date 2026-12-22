@@ -18,8 +18,11 @@ export interface CockpitAppOptions {
   socketPath: string;
   dispatchPrompt: (target: DispatchTarget, text: string) => Promise<DispatchResult>;
   focusPane?: (target: AgentId | 'cockpit') => boolean;
+  detach?: () => boolean;
   onQuit: () => Promise<void> | void;
 }
+
+const QUIT_CONFIRM_MS = 2_000;
 
 const TARGET_CYCLE: DispatchTarget[] = ['both', 'claude', 'gemini'];
 
@@ -124,6 +127,25 @@ const FORWARD_WORD_CSI = new Set(['\x1b[3;5~', '\x1b[3;3~']);
 const WORD_LEFT_CSI = new Set(['\x1b[1;5D', '\x1b[5D', '\x1b[1;3D', '\x1b[3D']);
 const WORD_RIGHT_CSI = new Set(['\x1b[1;5C', '\x1b[5C', '\x1b[1;3C', '\x1b[3C']);
 
+/** Shift, Alt or Ctrl with Enter, in both encodings terminals use. */
+const NEWLINE_CSI = new Set([2, 3, 5].flatMap((mod) => [`\x1b[13;${mod}u`, `\x1b[27;${mod};13~`]));
+
+/** Start and end of the line that holds `pos`, in code points. */
+function lineBounds(chars: string[], pos: number): { start: number; end: number } {
+  const start = pos === 0 ? 0 : chars.lastIndexOf('\n', pos - 1) + 1;
+  const end = chars.indexOf('\n', pos);
+  return { start, end: end === -1 ? chars.length : end };
+}
+
+/** Moves the cursor one line up or down, or returns null when there is no such line. */
+export function moveCursorLine(buffer: string, cursorIndex: number, step: -1 | 1): number | null {
+  const chars = cpArray(buffer);
+  const here = lineBounds(chars, cursorIndex);
+  if (step === -1 ? here.start === 0 : here.end === chars.length) return null;
+  const target = lineBounds(chars, step === -1 ? here.start - 1 : here.end + 1);
+  return Math.min(target.start + (cursorIndex - here.start), target.end);
+}
+
 export interface CockpitEditorState {
   target: DispatchTarget;
   inputBuffer: string;
@@ -137,6 +159,8 @@ export interface CockpitEditorState {
   pasteAccumulator: string;
   tabPrefix: string;
   tabCycleIndex: number;
+  /** Until when a second Ctrl+C or Ctrl+D counts as confirmation. */
+  quitArmedUntil: number;
 }
 
 export function createInitialEditorState(hasWeb: boolean): CockpitEditorState {
@@ -154,6 +178,7 @@ export function createInitialEditorState(hasWeb: boolean): CockpitEditorState {
     pasteAccumulator: '',
     tabPrefix: '',
     tabCycleIndex: 0,
+    quitArmedUntil: 0,
   };
 }
 
@@ -174,6 +199,17 @@ export function applyRawKeystrokeChunk(
   const resetTabCompletion = (): void => {
     ed.tabPrefix = '';
     ed.tabCycleIndex = 0;
+  };
+
+  const confirmQuit = (key: string): boolean => {
+    if (Date.now() < ed.quitArmedUntil) {
+      ed.quitArmedUntil = 0;
+      return true;
+    }
+    ed.quitArmedUntil = Date.now() + QUIT_CONFIRM_MS;
+    ed.statusFlash = `Press ${key} again to end the session · /detach leaves it running`;
+    needsPaint = true;
+    return false;
   };
 
   const insertAtCursor = (text: string): void => {
@@ -272,8 +308,9 @@ export function applyRawKeystrokeChunk(
       ed.pasteAccumulator += data.slice(idx, endMarker);
       // eslint-disable-next-line no-control-regex
       const cleaned = ed.pasteAccumulator
-        .replace(/[\r\n\t]+/g, ' ')
-        .replace(/[\x00-\x1f\x7f-\x9f]/g, '');
+        .replace(/\r\n?/g, '\n')
+        .replace(/\t/g, '  ')
+        .replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/g, '');
       insertAtCursor(cleaned);
       ed.pasteAccumulator = '';
       ed.inBracketedPaste = false;
@@ -298,6 +335,15 @@ export function applyRawKeystrokeChunk(
         const res = deleteWordBackward(ed.inputBuffer, ed.cursorIndex);
         ed.inputBuffer = res.buffer;
         ed.cursorIndex = res.cursorIndex;
+        resetTabCompletion();
+        needsPaint = true;
+        idx += 2;
+        continue;
+      }
+
+      // Alt+Enter -> line break
+      if (next === '\r' || next === '\n') {
+        insertAtCursor('\n');
         resetTabCompletion();
         needsPaint = true;
         idx += 2;
@@ -355,7 +401,11 @@ export function applyRawKeystrokeChunk(
         idx = seqEnd < data.length ? seqEnd + 1 : data.length;
 
         const chars = cpArray(ed.inputBuffer);
-        if (BACKWARD_WORD_CSI.has(seq)) {
+        if (NEWLINE_CSI.has(seq)) {
+          insertAtCursor('\n');
+          resetTabCompletion();
+          needsPaint = true;
+        } else if (BACKWARD_WORD_CSI.has(seq)) {
           const res = deleteWordBackward(ed.inputBuffer, ed.cursorIndex);
           ed.inputBuffer = res.buffer;
           ed.cursorIndex = res.cursorIndex;
@@ -388,10 +438,10 @@ export function applyRawKeystrokeChunk(
           ed.cursorIndex = Math.min(chars.length, ed.cursorIndex + 1);
           needsPaint = true;
         } else if (seq === '\x1b[H' || seq === '\x1b[1~') {
-          ed.cursorIndex = 0;
+          ed.cursorIndex = lineBounds(chars, ed.cursorIndex).start;
           needsPaint = true;
         } else if (seq === '\x1b[F' || seq === '\x1b[4~') {
-          ed.cursorIndex = chars.length;
+          ed.cursorIndex = lineBounds(chars, ed.cursorIndex).end;
           needsPaint = true;
         } else if (seq === '\x1b[3~') {
           if (ed.cursorIndex < chars.length) {
@@ -401,7 +451,11 @@ export function applyRawKeystrokeChunk(
             needsPaint = true;
           }
         } else if (seq === '\x1b[A') {
-          if (ed.history.length > 0) {
+          const above = moveCursorLine(ed.inputBuffer, ed.cursorIndex, -1);
+          if (above !== null) {
+            ed.cursorIndex = above;
+            needsPaint = true;
+          } else if (ed.history.length > 0) {
             ed.historyCursor = Math.max(0, ed.historyCursor - 1);
             ed.inputBuffer = ed.history[ed.historyCursor] ?? '';
             ed.cursorIndex = cpArray(ed.inputBuffer).length;
@@ -409,7 +463,11 @@ export function applyRawKeystrokeChunk(
             needsPaint = true;
           }
         } else if (seq === '\x1b[B') {
-          if (ed.history.length > 0) {
+          const below = moveCursorLine(ed.inputBuffer, ed.cursorIndex, 1);
+          if (below !== null) {
+            ed.cursorIndex = below;
+            needsPaint = true;
+          } else if (ed.history.length > 0) {
             ed.historyCursor = Math.min(ed.history.length, ed.historyCursor + 1);
             ed.inputBuffer = ed.history[ed.historyCursor] ?? '';
             ed.cursorIndex = cpArray(ed.inputBuffer).length;
@@ -470,7 +528,15 @@ export function applyRawKeystrokeChunk(
         idx++;
         continue;
       }
-      sawCr = ch === '\r';
+      // Enter sends \r in raw mode, so a bare \n is Ctrl+J: a line break in every terminal.
+      if (ch === '\n') {
+        insertAtCursor('\n');
+        resetTabCompletion();
+        needsPaint = true;
+        idx++;
+        continue;
+      }
+      sawCr = true;
       const toSend = ed.inputBuffer;
       ed.inputBuffer = '';
       ed.cursorIndex = 0;
@@ -487,9 +553,9 @@ export function applyRawKeystrokeChunk(
         ed.inputBuffer = '';
         ed.cursorIndex = 0;
         resetTabCompletion();
-        ed.statusFlash = 'Cleared input (press Ctrl+C again or /quit to exit)';
+        ed.statusFlash = 'Cleared input · /exit ends the session';
         needsPaint = true;
-      } else {
+      } else if (confirmQuit('Ctrl+C')) {
         callbacks.onQuit();
         return { needsPaint: false, quitting: true };
       }
@@ -498,7 +564,7 @@ export function applyRawKeystrokeChunk(
     }
 
     if (ch === '\x04') {
-      if (ed.inputBuffer.length === 0) {
+      if (ed.inputBuffer.length === 0 && confirmQuit('Ctrl+D')) {
         callbacks.onQuit();
         return { needsPaint: false, quitting: true };
       }
@@ -633,6 +699,7 @@ export async function runCockpitApp(options: CockpitAppOptions): Promise<void> {
             buf = buf.slice(boundary + 2);
             boundary = buf.indexOf('\n\n');
 
+            if (!rawEvent.startsWith('event: snapshot\n')) continue;
             const lines = rawEvent.split('\n');
             for (const line of lines) {
               if (line.startsWith('data: ')) {
@@ -719,6 +786,7 @@ export async function runCockpitApp(options: CockpitAppOptions): Promise<void> {
         dispatchPrompt: options.dispatchPrompt,
         focusPane: options.focusPane,
         requestQuit: shutdown,
+        detach: options.detach,
       });
       if (outcome.flash) {
         ed.statusFlash = outcome.flash;
@@ -771,7 +839,8 @@ export async function runCockpitApp(options: CockpitAppOptions): Promise<void> {
         void submitLine(toSend);
       },
       onQuit: () => {
-        void shutdown();
+        // Same unfinished-work check as typing the command.
+        void submitLine('/exit');
       },
       pageRows: process.stdout.rows || 14,
     });
